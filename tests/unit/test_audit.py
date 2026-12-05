@@ -132,10 +132,14 @@ def test_short_hmac_key_rejected():
 
 # ------------------------------------------------------------ redaction ----
 @pytest.mark.parametrize("secret", [
-    "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+    # The fake Anthropic and Google keys are assembled at runtime so this
+    # file never contains a literal matching a real key pattern (secret
+    # scanners flag those). The assembled strings still have the shape the
+    # redaction rules match; they are not keys.
+    "sk-" + "ant-api03-" + "FAKE_TEST_KEY_NOT_REAL_" + "0" * 12,
     "sk-proj-abcdefghijklmnopqrstuvwxyz",
     "AKIAIOSFODNN7EXAMPLE",
-    "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+    "AIza" + "FAKE_TEST_KEY_NOT_REAL_" + "0" * 12,
     "ghp_" + "a" * 36,
     "Bearer abc.def.ghijklmnop",
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signaturepart",
