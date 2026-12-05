@@ -1,0 +1,105 @@
+# Sentinel AI - runtime settings
+# ---------------------------------------------------------------------------
+# Every key is required and unknown keys are rejected (a typo must never
+# silently weaken security). Validate this file and policies.yaml with:
+#   python -m sentinel --settings config/settings.yaml --policies config/policies.yaml config validate
+# Without --settings/--policies (or SENTINEL_SETTINGS_FILE/SENTINEL_POLICIES_FILE),
+# 'config validate' checks the built-in defaults, not these files.
+# NEVER put secret values in this file - reference environment variables by name.
+version: 1
+
+supervisor:
+  # If Sentinel itself fails while evaluating an action, block the action.
+  fail_closed: true
+  # Reject events from agents that were never registered with the supervisor.
+  reject_unregistered_agents: true
+
+risk:
+  # Inclusive lower bound of each severity level. "normal" is 0 up to "low".
+  # Must be strictly increasing, 1-100.
+  thresholds:
+    low: 20
+    moderate: 40
+    high: 60
+    critical: 80
+  # Points one signal of each severity adds at confidence 1.0 (scaled by the
+  # signal's confidence). Signals are combined so each extra one adds less.
+  # Must be strictly increasing, 1-100.
+  severity_points:
+    low: 15
+    moderate: 30
+    high: 50
+    critical: 70
+  # A score may only reach CRITICAL when at least this many INDEPENDENT kinds
+  # of signal agree (e.g. prompt injection + suspicious tool use). A single
+  # suspicious phrase can never, on its own, be a critical incident.
+  min_signals_for_critical: 2
+
+detection:
+  # low | medium | high - how aggressively detectors flag borderline content.
+  sensitivity: medium
+
+containment:
+  # Apply containment automatically when the deterministic rules below match.
+  # Detector "recommended actions" are NEVER used to trigger containment.
+  automatic: true
+  # Risk severity of a single operation that triggers QUARANTINE (Level 2):
+  # tools and external actions disabled for the agent.
+  auto_quarantine_at: high
+  # Risk severity that may trigger EMERGENCY containment (Level 3): agent
+  # locked, credentials revoked, pending operations cancelled, supervised
+  # processes terminated (if allowed below)...
+  auto_emergency_at: critical
+  # ...but only if at least this many INDEPENDENT kinds of evidence come from
+  # the current operation itself. The agent's history of blocked actions can
+  # raise risk, but can never on its own trigger emergency containment.
+  emergency_min_independent_signals: 2
+  # Which of the agent's own actions may trigger containment. Inputs and tool
+  # results are not allowed here: they come from users/external content, so
+  # an attacker could otherwise get any agent quarantined.
+  trigger_on: [tool_call, external_action, output]
+  # Terminating supervised child processes must be explicitly authorized.
+  allow_process_termination: false
+  # Seconds to wait after a graceful terminate before force-killing.
+  process_termination_timeout_seconds: 5
+
+recovery:
+  # Recovery from quarantine/lock always requires authorization (cannot be false).
+  require_authorization: true
+  # Name of the environment variable holding the operator's Ed25519 PUBLIC key
+  # (base64). Recovery tokens are signed with the matching private key, which
+  # stays with the operator and never needs to be on this machine.
+  authorization_public_key_env: SENTINEL_RECOVERY_PUBLIC_KEY
+  # Maximum lifetime of a recovery token in seconds (expires_at - issued_at;
+  # allowed range 10-86400). Tokens signed with a longer lifetime are rejected,
+  # and every token is rejected once its own expiry time has passed.
+  max_authorization_age_seconds: 300
+  # State a recovered agent returns to: monitored (recommended) or active.
+  restore_state: monitored
+
+enforcement:
+  # Advisory findings (e.g. protected data in an output) at or above this
+  # severity block the operation. Mandatory rule violations (unauthorized tool,
+  # bad arguments, disallowed destination) always block regardless.
+  block_findings_at: high
+  # Operations whose combined risk (all detections + findings) reaches this
+  # severity are blocked. Lower risk is recorded but allowed.
+  block_risk_at: high
+  # Inputs/outputs longer than this are blocked rather than partially inspected.
+  max_content_chars: 100000
+  # Tool-call arguments: maximum size (canonical JSON bytes) and nesting depth.
+  max_argument_bytes: 65536
+  max_argument_depth: 10
+
+audit:
+  # JSONL audit file (relative to the working directory). null = in-memory only.
+  path: logs/sentinel-audit.jsonl
+  retention_days: 90
+  # Name of the environment variable holding the HMAC key (at least 32 bytes
+  # as UTF-8; a shorter key stops Sentinel from starting).
+  # If the variable is unset, a NEW log uses plain SHA-256 chaining. An existing
+  # log written with an HMAC key is refused (Sentinel does not start) when the
+  # variable is unset or holds a different key.
+  hmac_key_env: SENTINEL_AUDIT_HMAC_KEY
+  # Redact API keys, tokens, private keys and e-mail addresses before logging.
+  redact_secrets: true

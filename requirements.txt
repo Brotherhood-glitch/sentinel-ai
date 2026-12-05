@@ -1,0 +1,5 @@
+# Runtime dependencies (mirrors pyproject.toml). For development use:
+#   pip install -e ".[dev]"
+PyYAML>=6.0,<7
+click>=8.1,<9
+cryptography>=42,<48

@@ -1,0 +1,32 @@
+# Line endings
+# -----------
+# The file types below are stored with LF line endings in the repository.
+# On checkout, git uses each contributor's own setting (core.autocrlf /
+# core.eol), so Windows users may see CRLF in their working copy. Types are
+# listed explicitly instead of "* text=auto" so that unknown files are not
+# converted.
+
+*.py      text diff=python
+*.md      text diff=markdown
+*.toml    text
+*.txt     text
+*.yaml    text
+*.yml     text
+*.cfg     text
+*.ini     text
+LICENSE   text
+.gitignore      text
+.gitattributes  text
+
+# GitHub Actions workflows: always LF, on every platform.
+.github/**/*.yml   text eol=lf
+.github/**/*.yaml  text eol=lf
+
+# Never convert these. Audit logs and their anchors are hash-chained: changing
+# any byte, including a line ending, makes verification fail. Keys and audit
+# logs must not be committed at all (see .gitignore); this only ensures git
+# never alters them if one is added deliberately.
+*.jsonl   -text
+*.anchor  -text
+*.key     -text
+*.pem     -text

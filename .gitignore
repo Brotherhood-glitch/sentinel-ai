@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Sentinel runtime output (audit logs may contain security evidence)
+logs/
+*.jsonl
+# Audit-log anchor (<log>.anchor) and the temporary file used to replace it.
+# Runtime artifacts written next to the audit log. Tests create theirs in
+# pytest's tmp_path; a deliberate fixture would need a "!" exception here.
+*.anchor
+*.anchor.tmp
+
+# Secrets - never commit
+.env
+.env.*
+*.key
+*.pem
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

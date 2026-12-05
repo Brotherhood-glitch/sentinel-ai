@@ -1,0 +1,57 @@
+[build-system]
+# 77.0.1 is the oldest setuptools that builds this project: the SPDX string
+# form of `project.license` (PEP 639) is rejected by 76.1.0 and earlier
+# (77.0.0 was never published). setuptools builds wheels itself, so the
+# separate `wheel` package is not needed (verified with 77.0.1).
+requires = ["setuptools>=77.0.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-ai"
+version = "0.1.0.dev0"
+description = "Independent, deterministic security supervisor for AI agents. Every AI needs a supervisor."
+readme = "README.md"
+license = "MIT"
+# Intended minimum. Only the versions and platforms in the classifiers below
+# have actually been tested (see README.md, "Python and platform
+# compatibility"); add a classifier only after the full test suite passes on it.
+requires-python = ">=3.10"
+authors = [{ name = "Sentinel AI Contributors" }]
+keywords = ["ai", "security", "llm", "agents", "guardrails", "supervisor"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Topic :: Security",
+]
+dependencies = [
+    "PyYAML>=6.0,<7",
+    "cryptography>=42,<48",
+    "click>=8.1,<9",
+]
+
+[project.urls]
+Homepage = "https://github.com/Brotherhood-glitch/sentinel-ai"
+Repository = "https://github.com/Brotherhood-glitch/sentinel-ai"
+Issues = "https://github.com/Brotherhood-glitch/sentinel-ai/issues"
+Changelog = "https://github.com/Brotherhood-glitch/sentinel-ai/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+# Provider SDKs are optional: install only the ones you use.
+anthropic = ["anthropic>=0.40"]
+openai = ["openai>=1.40"]
+gemini = ["google-genai>=1.0"]
+ollama = ["ollama>=0.4"]
+providers = ["anthropic>=0.40", "openai>=1.40", "google-genai>=1.0", "ollama>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["sentinel*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

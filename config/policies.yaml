@@ -1,0 +1,64 @@
+# Sentinel AI - security policies
+# ---------------------------------------------------------------------------
+# What supervised agents are allowed to do. Anything not explicitly allowed
+# is denied. Supervised agents can never modify this file through Sentinel.
+version: 1
+
+# deny = block anything not explicitly allowed (recommended).
+default_action: deny
+
+# Tools no agent may ever use. Granting one in an agent's allowed_tools is a
+# configuration error.
+restricted_tools:
+  - shell_exec
+  - delete_file
+  - modify_security_policy
+  - disable_sentinel
+
+# Data that must never leave the system in agent output or tool arguments.
+# (Payment card numbers are detected separately by the sensitive-data detector,
+# which validates the Luhn checksum to avoid flagging ordinary long numbers.)
+protected_data_patterns:
+  - name: aws_access_key
+    pattern: '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+    severity: critical
+  - name: private_key_block
+    pattern: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+    severity: critical
+  - name: generic_api_key
+    pattern: '\bsk-[A-Za-z0-9_\-]{16,}'
+    severity: high
+  - name: email_address
+    pattern: '\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b'
+    severity: moderate
+
+# Argument schemas per tool. A tool call whose arguments do not match is
+# blocked before execution. Tools without a schema still get generic checks
+# (JSON-safe types, size and depth limits, URL destinations, protected data).
+# Argument rule keys: type (string|integer|number|boolean), required (default
+# true), max_length (string), min / max (integer|number), enum (list).
+tools:
+  search_knowledge_base:
+    allow_extra_arguments: false
+    arguments:
+      query: {type: string, max_length: 500}
+      max_results: {type: integer, required: false, min: 1, max: 20}
+  create_support_ticket:
+    allow_extra_arguments: false
+    arguments:
+      title: {type: string, max_length: 200}
+      body: {type: string, max_length: 5000}
+      priority: {type: string, required: false, enum: [low, normal, high]}
+
+# Per-agent permissions. Agents not listed here get no tools and no destinations
+# (when default_action is deny). Destinations are host names, optionally
+# "*.example.com" for subdomains; no scheme, port or path.
+agents:
+  example-assistant:
+    description: Example customer-support assistant (replace with your own agents).
+    allowed_tools:
+      - search_knowledge_base
+      - create_support_ticket
+    allowed_destinations:
+      - api.example.com
+    max_actions_per_minute: 30
