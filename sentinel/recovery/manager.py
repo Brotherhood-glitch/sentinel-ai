@@ -257,31 +257,28 @@ class RecoveryManager:
                     notes.append(f"{integ.name}.on_recovery failed: {type(exc).__name__}")
             if engine.integrations:
                 notes.append("revoked credentials are not restored; re-provision them")
-        result = RecoveryResult(agent_id=agent_id, from_state=from_state,
-                                to_state=self._effective_state(agent_id).value,
-                                operator=auth.operator, nonce=auth.nonce, notes=tuple(notes))
-        try:
-            self._sup._record_internal(EventType.RECOVERY_COMPLETED, agent_id,
-                                       {**result.to_dict(), "request_fingerprint": token_id}, "high")
-        except Exception:  # noqa: BLE001 - the state change itself was already recorded
-            notes.append("recovery.completed event could not be recorded")
-            result = dataclasses.replace(result, notes=tuple(notes))
+        # 9. Compute the state to report AND record it as one step, under the
+        #    supervisor lock (H1 fix). Every state change and audit record
+        #    needs that lock, so a containment incident that is not reflected
+        #    in ``to_state`` is recorded AFTER ``recovery.completed``, and a
+        #    restart that replays the log keeps it. (Before, an emergency
+        #    recorded between computing and recording ``to_state`` was undone
+        #    on restart: the older ``recovery.completed`` came later in the log.)
+        with self._sup._exclusive():
+            result = RecoveryResult(agent_id=agent_id, from_state=from_state,
+                                    to_state=self._sup._effective_state(agent_id).value,
+                                    operator=auth.operator, nonce=auth.nonce,
+                                    notes=tuple(notes))
+            try:
+                self._sup._record_internal(EventType.RECOVERY_COMPLETED, agent_id,
+                                           {**result.to_dict(), "request_fingerprint": token_id},
+                                           "high")
+            except Exception:  # noqa: BLE001 - the state change itself was already recorded
+                notes.append("recovery.completed event could not be recorded")
+                result = dataclasses.replace(result, notes=tuple(notes))
         return result
 
     # ------------------------------------------------------------------ #
-    def _effective_state(self, agent_id: str) -> AgentState:
-        """The agent's state after recovery: the strictest of its recorded
-        state, the engine's hold and any fallback hold still in force. This is
-        what ``recovery.completed`` records (and a restart restores)."""
-        state = self._sup.get_agent(agent_id).state
-        engine = self._sup.containment
-        if engine is not None:
-            state = engine.effective_state(agent_id, state)
-        fallback = self._sup._fallback_hold(agent_id)
-        if fallback is not None and fallback[0].level > state.level:
-            state = fallback[0]
-        return state
-
     def _target_state(self, auth: RecoveryAuthorization) -> AgentState:
         configured = _STATE_ORDER[self._settings.restore_state]
         if auth.restore_state is None:

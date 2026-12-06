@@ -96,6 +96,25 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
 - `Sentinel.agent_state()` did not include fallback holds; it now returns
   the strictest of the recorded state, the engine's hold and any fallback
   hold.
+- A containment (emergency, engine hold or fallback hold) that took effect
+  after `recover()` computed the state it reports could be recorded before
+  `recovery.completed`; a restart replayed the older record last and
+  released the agent. `recover()` now computes and records that state as one
+  step under the supervisor lock, so such an incident is logged after it.
+- `engine.processes.spawn()` and `Supervisor.deregister_agent()` checked
+  only the recorded state: an agent held by an engine hold, a fallback hold
+  or a hold kept after a partial release could start processes and be
+  deregistered. Both now use the enforced state (one shared check,
+  `Supervisor._effective_state`, also used by the interceptor,
+  `Sentinel.agent_state()` and recovery). `spawn()` checks, starts and
+  registers the process under the lock EMERGENCY termination uses, so a
+  process started while an emergency runs is terminated with the others.
+- New tests `tests/integration/test_phase7_enforcement.py` (10,
+  deterministic): the exact recovery/restart ordering for an emergency, an
+  engine hold and a fallback hold; spawn and deregister refused for every
+  hold type (incl. the partial-release case) and allowed after a covering
+  recovery; a process start racing an emergency. Against the previous
+  implementation 7 fail on behaviour and the 3 over-correction guards pass.
 - New tests `tests/integration/test_phase7_incidents.py` (59): deterministic
   (frozen host clock; threads released by events at fixed points) for
   same/lower-level re-containment after signing and during recovery,

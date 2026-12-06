@@ -9,7 +9,14 @@ Guarantees:
 * Termination happens only during EMERGENCY containment and only if
   ``containment.allow_process_termination`` is true.
 * Contained agents cannot start new processes (no unauthorized restart).
-  Nothing is restarted automatically after termination or recovery.
+  "Contained" is the ENFORCED state: the recorded state, the containment
+  engine's hold and any fallback hold (Phase 7), so an agent held while its
+  recorded state is not contained cannot start one either. The check, the
+  start and the registration of the process are one step under the
+  ``ProcessSupervisor`` lock, which EMERGENCY termination also takes to list the
+  agent's processes: a process is either refused or terminated with the
+  others, never missed. Nothing is restarted automatically after termination
+  or recovery.
 
 Limitations: only the direct child is terminated. Grandchildren the child
 spawned itself (e.g. a shell's children) may survive, depending on the OS.
@@ -73,16 +80,21 @@ class ProcessSupervisor:
             raise ProcessSpawnError("shell=True is not allowed for supervised processes")
         if isinstance(args, (str, bytes)) or not all(isinstance(a, str) for a in args):
             raise ProcessSpawnError("args must be a list of strings")
-        try:
-            state = self._sup.get_agent(agent_id).state
-        except Exception as exc:  # noqa: BLE001
-            raise ProcessSpawnError(f"cannot start process: {exc}") from exc
-        if state.is_contained:
-            raise ProcessSpawnError(
-                f"agent {agent_id!r} is {state.value}; it may not start processes")
-        popen = subprocess.Popen(list(args), **popen_kwargs)
-        proc = SupervisedProcess(agent_id, name or args[0], popen, time.monotonic())
+        # Check, start and register as ONE step under the lock that EMERGENCY
+        # termination takes to list processes (Phase 7: no time-of-check /
+        # time-of-use gap). A containment hold is set before termination
+        # starts, so either this sees the hold and refuses, or the process is
+        # registered before termination lists it and is terminated with it.
         with self._lock:
+            try:
+                state = self._sup._effective_state(agent_id)
+            except Exception as exc:  # noqa: BLE001
+                raise ProcessSpawnError(f"cannot start process: {exc}") from exc
+            if state.is_contained:
+                raise ProcessSpawnError(
+                    f"agent {agent_id!r} is {state.value}; it may not start processes")
+            popen = subprocess.Popen(list(args), **popen_kwargs)
+            proc = SupervisedProcess(agent_id, name or args[0], popen, time.monotonic())
             self._procs.setdefault(agent_id, []).append(proc)
         try:
             self._sup._record_internal(EventType.PROCESS_STARTED, agent_id,

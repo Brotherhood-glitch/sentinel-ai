@@ -208,9 +208,23 @@ Every request must pass, in order (the first failure is audited as
    a repeat QUARANTINE of a QUARANTINED agent) and lands after the
    pre-release check releases the older *state*, keeps the newer hold, and
    `recover()` returns with the note "a newer containment was applied
-   during recovery and remains in force". The agent stays denied
-   throughout; `recovery.completed` records the effective state (e.g.
-   `quarantined`), and a restart restores it.
+   during recovery and remains in force". Every Sentinel enforcement path
+   checks the **enforced** state - the strictest of the recorded state, the
+   engine's hold and any fallback hold - so the kept hold still denies the
+   agent's tool and model calls (interceptor, adapters, `execute_tool`,
+   `guard_tool`), refuses `engine.processes.spawn(...)` and
+   `Supervisor.deregister_agent(...)`, and is what `Sentinel.agent_state()`
+   reports. Only `AgentRecord.state` (from `get_agent`, `list_agents`,
+   `status()`) shows the released recorded state (see Known limitations).
+
+   **Recording the result.** `recover()` computes the state it reports
+   (`to_state`, the enforced state) and records `recovery.completed` as one
+   step under the supervisor lock. Every agent state change and every audit
+   record is made under that lock, so an incident that is not reflected in
+   `to_state` is recorded **after** `recovery.completed`, and replaying the
+   log at the next start keeps it. (Before, an emergency, an engine hold or
+   a fallback hold recorded between those two steps was undone by a
+   restart: the older `recovery.completed` came later in the log.)
 
    **Lifecycle of the sequence number.** It is kept in memory by one
    `Supervisor` object and is never written to the audit log or to tokens.
@@ -346,7 +360,7 @@ suite (current results are recorded in DEVELOPMENT_STATUS.md). It does
 | **Containment engine / kill switch** (hold-first deny-list, per-action results, idempotent, concurrent-safe, failures audited and retried) | `sentinel/containment/engine.py` |
 | **Integrations interface** (`suspend` / `revoke`) with an in-memory mock credential store | `sentinel/containment/integrations.py` |
 | **Cancellation of in-flight guarded tool calls** (cooperative token; result withheld; race between authorization and execution closed) | `sentinel/containment/pending.py`, `sentinel/interceptor/` |
-| **Supervised child processes** (only processes Sentinel started; termination only when authorized; contained agents cannot spawn; `shell=True` refused) | `sentinel/containment/processes.py` |
+| **Supervised child processes** (only processes Sentinel started; termination only when authorized; contained or held agents cannot spawn, checked atomically with EMERGENCY termination; `shell=True` refused) | `sentinel/containment/processes.py` |
 | **Recovery Manager** (Ed25519-signed single-use tokens, external-caller check, config + audit validation, audit-before-release) | `sentinel/recovery/` |
 | **Containment persisted across restarts** via audit-log replay | `sentinel/core/supervisor.py` |
 | **`Sentinel` API** (`inspect` for content only; `check_tool_call` / `execute_tool` / `guard_tool` for pre-execution authorization; `inspect_tool_result` separate) | `sentinel/api.py` |
@@ -372,6 +386,8 @@ own). Test files: `tests/adversarial/test_phase7_regressions.py`,
 | F5b | High | On a coarse host clock (Windows, Python 3.10-3.12) an emergency during recovery could carry the **same** time as the start of `recover()` and was released (CI failures; reproduced with a simulated clock) | Containment sequence number (Recovery step 6, "Ordering guarantee") | `test_phase7_recovery.py`: `test_coarse_clock_*`, `test_concurrent_emergency_after_recovery_start_refused_by_sequence_alone` |
 | F5c | High | A repeat containment at the same or a lower level took no new time or number: a token signed before it, or a recovery already running, released the agent; a restart forgot it | Every request is an incident (Recovery step 6, "Containment incidents"); restored states keep the latest incident time | `test_phase7_incidents.py` (Stages 1-2) |
 | F5d | High | Interceptor fallback holds had no time or number, were private to one `Interceptor`, were cleared by **any** completed recovery and were lost on restart | Supervisor-owned fallback holds, checked and lifted like engine holds, audited as `containment.fallback_hold` (Recovery step 6, "Interceptor fallback holds") | `test_phase7_incidents.py` (Stages 3-4) |
+| F5e | High | A containment (emergency, engine hold, fallback hold) that took effect after `recover()` computed `to_state` could be recorded **before** `recovery.completed`; a restart replayed the older record last and released the agent | `to_state` computed and recorded under the supervisor lock (Recovery step 6, "Recording the result") | `test_phase7_enforcement.py`: `test_newer_incident_during_completion_record_survives_restart[*]` |
+| F5f | High | `ProcessSupervisor.spawn` and `Supervisor.deregister_agent` checked only the recorded state: an agent held by an engine hold, a fallback hold or a kept hold after a partial release could start processes and be deregistered; a process started while an EMERGENCY ran could escape its termination | One enforced-state check (`Supervisor._effective_state`) for every path; spawn checks, starts and registers under the lock termination uses | `test_phase7_enforcement.py`: `test_held_agent_cannot_*[*]`, `test_process_start_racing_emergency_is_terminated` |
 
 F5c and F5d were checked differently from the rows above: the new tests
 were run against the previous implementation (an isolated copy). 37 of the
@@ -379,7 +395,11 @@ were run against the previous implementation (an isolated copy). 37 of the
 was cleared), 12 failed only because the new internal API did not exist
 yet, and 10 (guards against over-correction) passed on both. The 15.6 ms
 Windows clock is **simulated** in these tests; they have not been run on
-Windows with Python 3.10-3.12 locally.
+Windows with Python 3.10-3.12 locally. F5e and F5f were checked the same
+way: the 7 new tests for them fail on behaviour against the previous
+implementation (a newer containment recorded before `recovery.completed`;
+spawn not refused; the racing process not terminated), and the 3
+over-correction guards pass on both.
 | F6 | Medium | Injections encoded as hex, URL-encoding, HTML entities, base64-in-base64 or dot-separated letters were missed | Decoded views are scanned like the original; a hit also counts as obfuscation | `test_F6_*`, incl. a benign-encoded-text false-positive guard |
 | F8 | Low | Luhn-valid reference numbers starting with 0/1 were flagged as payment cards | Card numbers must start with 2-6 | `test_F8_*` |
 | F9 | Low | Ollama adapter accepted a non-object `message` as an empty reply | Raised as `MalformedResponseError`, audited | `test_F9_*` |
@@ -635,15 +655,33 @@ cannot silently drift from the code.
   `revoke()` is reported and retried, but until it succeeds the credential
   may still work *outside* Sentinel.
 - **A failed state change** leaves the agent held by the in-memory deny-list
-  (and recorded in the audit log for restarts), but other code that reads
-  `agent.state` directly will see the old state.
+  (and recorded in the audit log for restarts). Sentinel's enforcement paths
+  (tool and model calls, `engine.processes.spawn`, `deregister_agent`,
+  `Sentinel.agent_state()`) use the enforced state and deny it, but
+  `AgentRecord.state` - and code of yours that reads it, `list_agents()`
+  or `Supervisor.status()` - shows the old recorded state. Use
+  `Sentinel.agent_state()` to decide whether an agent may act.
 - **Holds are per supervisor**; nothing is shared between processes.
 - **A hold-only incident during recovery releases the older state.** An
   incident that only renews a hold (see Recovery step 6, "What is atomic")
   and lands after the pre-release check does not stop the release of the
-  agent's older *state*: the newer hold is kept and still denies the
-  agent, but code that reads `agent.state` directly sees MONITORED (or
-  ACTIVE) until a new incident or a restart.
+  agent's older *state*: the newer hold is kept and every Sentinel
+  enforcement path still denies the agent, but `AgentRecord.state` shows
+  MONITORED (or ACTIVE) until a new incident, a covering recovery or a
+  restart (which restores the held state from `recovery.completed`).
+- **A hold set while an agent is being deregistered.** Holds are set
+  without the supervisor lock (so a containment never waits for it). A hold
+  set just after `deregister_agent` checked the agent does not stop that
+  deregistration; the hold stays in force for the agent id, so the agent
+  is denied again as soon as it is registered, and the incident's audit
+  record restores it after a restart.
+- **Process start and the kill switch.** `spawn()` checks the enforced
+  state, starts the process and registers it under one lock that EMERGENCY
+  termination also takes, so a process is either refused or terminated
+  with the agent's others. An EMERGENCY therefore waits for a process start
+  already in progress. QUARANTINE does not terminate processes, so a
+  process started just before a quarantine keeps running; termination only
+  happens if `allow_process_termination: true`.
 - **Incidents that could not be audited are not restored after a
   restart.** An incident whose audit write failed (a `containment.applied`
   reported with `audited: false`, or a fallback hold whose

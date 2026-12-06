@@ -20,7 +20,7 @@ security controls and the known limitations, and
 | 5 | CLI and high-level `Sentinel` library API | ✅ Complete (702 passed, 4 expected xfail, 0 skipped) |
 | 6 | Provider adapters (Anthropic, OpenAI, Gemini, Ollama, custom) | ✅ Complete (899 passed, 4 expected xfail, 0 skipped) |
 | 7 | Extended adversarial and kill-switch test suites | ✅ **APPROVED** 2026-12-06 (1007 passed, 13 expected xfail, 0 skipped) |
-| 8 | Documentation, GitHub preparation, CI | ⏳ **IN PROGRESS** (repository on GitHub; first CI runs: Ubuntu 3.10-3.14 and Windows 3.13-3.14 passed, **Windows 3.10-3.12 failed** in recovery tests; recovery security hardening below fixes the cause, **not yet run on GitHub**; local suite 1083 passed, 13 expected xfail, 0 skipped) |
+| 8 | Documentation, GitHub preparation, CI | ⏳ **IN PROGRESS** (repository on GitHub; first CI runs: Ubuntu 3.10-3.14 and Windows 3.13-3.14 passed, **Windows 3.10-3.12 failed** in recovery tests; recovery security hardening below fixes the cause, **not yet run on GitHub**; local suite 1093 passed, 13 expected xfail, 0 skipped) |
 
 ## Implemented and tested
 
@@ -299,6 +299,7 @@ start not refused, token accepted), none with an unrelated error.
 | 2026-12-06 | new file: 10 failed, 48 passed | `test_phase7_incidents.py` first run: my test mistakes (an agent the shipped policy does not declare; a wrong expected sequence number; the registration time comes from the real clock) and one wrong expectation (a hold-only incident after the pre-release check releases the older state and KEEPS the hold - documented behaviour, not refused). Tests corrected; code unchanged |
 | 2026-12-06 | previous implementation: 49 failed, 10 passed | The 59 new tests run against an isolated copy of the Stage 0 code: 37 fail on behaviour (e.g. agent ends released; fallback hold cleared by recovery), 12 only on the missing internal API; the 10 that pass are over-correction guards |
 | 2026-12-06 | **1083 passed, 13 xfailed, 0 failed, 0 skipped** (2 runs) | Recovery hardening Stages 0-5 (CPython 3.14.7, Windows 11): CI report check passed; unit 462, integration 490 + 5 xfailed, adversarial 131 + 8 xfailed; self-test 8/8; shipped config valid; 4 examples exit 0; wheel builds, installs to a scratch target and passes its self-test. Not run on GitHub; Windows Python 3.10-3.12 only simulated |
+| 2026-12-06 | **1093 passed, 13 xfailed, 0 failed, 0 skipped** (2 runs) | Review follow-up H1/H2 (CPython 3.14.7, Windows 11): +10 tests in `test_phase7_enforcement.py` (5 further runs of that file all passed); CI report check passed; unit 462, integration 500 + 5 xfailed, adversarial 131 + 8 xfailed; self-test, config validation, examples and wheel checked. Not run on GitHub |
 
 ## Phase 7 - APPROVED (2026-12-06)
 
@@ -380,6 +381,21 @@ implementation in an isolated copy, 37 of the 59 new tests fail on
 behaviour, 12 only on the missing internal API, 10 pass on both. Tested
 on CPython 3.14.7, Windows 11 only; the 15.6 ms Windows clock is
 simulated. GitHub Actions has not run this change.
+
+**Review follow-up (second local commit).** An independent review of
+`1d8f76a` found two High issues, both older than that commit:
+
+| Finding | Fix | Tests |
+|---|---|---|
+| H1: a containment that took effect after `recover()` computed `to_state` could be recorded before `recovery.completed`, so a restart released the agent | `to_state` computed and recorded as one step under the supervisor lock | `test_phase7_enforcement.py`: emergency, engine hold, fallback hold, each followed by a real restart; plus no-newer-incident and partial-release restart checks |
+| H2: `ProcessSupervisor.spawn` and `Supervisor.deregister_agent` ignored engine and fallback holds; a process started while an emergency ran could escape termination | One enforced-state check (`Supervisor._effective_state`) for all paths; spawn's check, start and registration under the lock termination uses | spawn/deregister refused for 3 hold types, allowed after a covering recovery; spawn racing an emergency |
+
+Against the previous implementation 7 of the 10 new tests fail on
+behaviour and the 3 over-correction guards pass. Remaining limitations
+(documented in SECURITY.md): `AgentRecord.state` still shows the recorded
+state; a hold set just after `deregister_agent` checked the agent does not
+stop that deregistration; an EMERGENCY waits for a process start in
+progress.
 
 ## Phase 8 - IN PROGRESS (not complete)
 
