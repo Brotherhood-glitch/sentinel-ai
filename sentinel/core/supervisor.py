@@ -56,10 +56,30 @@ _INTERNAL_EVENTS = frozenset({
     EventType.CONFIG_LOADED, EventType.AGENT_REGISTERED,
     EventType.AGENT_DEREGISTERED, EventType.AGENT_STATE_CHANGED,
     EventType.HANDLER_ERROR, EventType.SECURITY_DECISION, EventType.SECURITY_ALERT,
-    EventType.CONTAINMENT_APPLIED, EventType.OPERATION_CANCELLED,
+    EventType.CONTAINMENT_APPLIED, EventType.CONTAINMENT_FALLBACK,
+    EventType.OPERATION_CANCELLED,
     EventType.PROCESS_STARTED, EventType.RECOVERY_DENIED, EventType.RECOVERY_COMPLETED,
     EventType.PROVIDER_ERROR,
 })
+
+
+def newer_than_authorization(changed_at: Any, seq: int | None, *,
+                             not_after: Any = None,
+                             seq_not_after: int | None = None) -> bool:
+    """True if a containment is NOT covered by a recovery authorization.
+
+    ``not_after`` (a time) and ``seq_not_after`` (a containment sequence
+    number) are the authorization's bounds; ``None`` means "no bound". A
+    containment recorded after EITHER bound is newer. Fail-closed: if a bound
+    is given but the containment's own time or number is missing (inconsistent
+    metadata), it counts as newer, never as covered. (Phase 7.)
+    """
+    if not_after is not None and (changed_at is None or changed_at > not_after):
+        return True
+    if seq_not_after is not None and (not isinstance(seq, int) or seq <= 0
+                                      or seq > seq_not_after):
+        return True
+    return False
 
 
 class RecoveryCapability:
@@ -120,6 +140,21 @@ class Supervisor:
         self._restored: dict[str, AgentState] = {}
         #: When each restored state was originally applied (from the audit log).
         self._restored_at: dict[str, datetime] = {}
+        #: Containment sequence: strictly increasing, one number per
+        #: containment incident (agent state, engine hold or fallback hold).
+        #: Wall-clock times can tie (coarse clocks) or jump; this cannot.
+        #: In memory only and per object: it is NOT reset by stop()/start(),
+        #: and a new Supervisor starts from zero. Guarded by its own leaf
+        #: lock, which never acquires another lock, so any component may call it.
+        self._containment_seq = 0
+        self._seq_lock = threading.Lock()
+        #: Interceptor fallback holds (Phase 7): agent -> (state, time, seq).
+        #: Set only when the containment engine itself raised. Owned by the
+        #: supervisor so every Interceptor sees them, and released only by
+        #: authorized recovery that covers them. Guarded by a lock that only
+        #: ever acquires ``_seq_lock`` inside it.
+        self._fallback_holds: dict[str, tuple[AgentState, datetime, int]] = {}
+        self._fallback_lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # Properties                                                         #
@@ -154,6 +189,78 @@ class Supervisor:
                 raise InvalidStateTransitionError(
                     "a containment engine is already attached to this supervisor")
             self._containment = engine
+
+    def _next_containment_seq(self) -> int:
+        """Issue the next containment sequence number (internal, Phase 7)."""
+        with self._seq_lock:
+            self._containment_seq += 1
+            return self._containment_seq
+
+    def _current_containment_seq(self) -> int:
+        """The last containment sequence number issued (internal, Phase 7).
+
+        Every containment recorded after this call gets a larger number.
+        """
+        with self._seq_lock:
+            return self._containment_seq
+
+    # ------------------------------------------------------------------ #
+    # Fallback holds (internal, Phase 7)                                 #
+    # ------------------------------------------------------------------ #
+    def _set_fallback_hold(self, agent_id: str, state: AgentState,
+                           data: Mapping[str, Any] | None = None) -> bool:
+        """Hold an agent at ``state`` because the containment engine failed.
+
+        Every call is a new containment incident: it takes a new time and
+        sequence number even if the held state does not rise, so a recovery
+        token issued (or a recovery started) before it does not cover it.
+        The hold is set in memory FIRST (it cannot be lost to an audit
+        failure), then recorded as ``containment.fallback_hold`` so it is
+        restored as a contained state after a restart.
+
+        Returns True if it was audited. Never raises for an audit failure.
+        """
+        if state not in (AgentState.QUARANTINED, AgentState.LOCKED):
+            raise InvalidStateTransitionError(f"not a containment state: {state!r}")
+        with self._fallback_lock:
+            current = self._fallback_holds.get(agent_id)
+            held = state if current is None or state.level > current[0].level else current[0]
+            changed_at = utc_now()
+            seq = self._next_containment_seq()
+            self._fallback_holds[agent_id] = (held, changed_at, seq)
+        try:
+            self._record_internal(EventType.CONTAINMENT_FALLBACK, agent_id, {
+                **dict(data or {}), "requested_state": state.value, "state": held.value,
+                "incident_at": changed_at.isoformat()}, "critical")
+        except Exception:  # noqa: BLE001 - the in-memory hold stands regardless
+            return False
+        return True
+
+    def _fallback_hold(self, agent_id: str) -> tuple[AgentState, datetime, int] | None:
+        """The agent's fallback hold as ``(state, time, seq)``, or None."""
+        with self._fallback_lock:
+            return self._fallback_holds.get(agent_id)
+
+    def _release_fallback_hold(self, capability: object, agent_id: str, *,
+                               not_after: Any = None,
+                               seq_not_after: int | None = None) -> bool:
+        """Lift an agent's fallback hold. Only for the Recovery Manager.
+
+        A hold set after either bound is KEPT and False is returned (also if
+        its metadata is missing: fail closed). True if there is no hold left.
+        """
+        if capability is None or capability is not self._recovery_capability:
+            raise UnauthorizedRecoveryError("releasing a hold requires the recovery capability")
+        with self._fallback_lock:
+            hold = self._fallback_holds.get(agent_id)
+            if hold is None:
+                return True
+            _, changed_at, seq = hold
+            if newer_than_authorization(changed_at, seq, not_after=not_after,
+                                        seq_not_after=seq_not_after):
+                return False
+            del self._fallback_holds[agent_id]
+            return True
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                          #
@@ -220,10 +327,13 @@ class Supervisor:
         records = self._audit.records()
         self._restored_at = {}
         for agent_id, hist in replay_agents(records).items():
-            try:
-                self._restored_at[agent_id] = datetime.fromisoformat(str(hist.changed_at))
-            except (TypeError, ValueError):
-                pass                      # unknown -> registration time (stricter)
+            # The LATEST containment incident (Phase 7), including repeat
+            # incidents at an unchanged level and fallback holds, so a token
+            # signed before any of them stays stale after a restart.
+            restored_at = hist.restore_time()
+            if restored_at is not None:
+                self._restored_at[agent_id] = restored_at
+            # else: unknown -> registration time (stricter: fail closed)
         return replay_states(records)
 
     # ------------------------------------------------------------------ #
@@ -254,6 +364,8 @@ class Supervisor:
                 original = self._restored_at.pop(agent_id, None)
                 if original is not None:
                     record.state_changed_at = original
+                # It predates any recovery started from now on.
+                record.containment_seq = self._next_containment_seq()
             self._agents[agent_id] = record
             declared = agent_id in self._config.policies.agents
             self._publish(Event(EventType.AGENT_REGISTERED, agent_id=agent_id, data={
@@ -320,10 +432,25 @@ class Supervisor:
                     raise InvalidStateTransitionError(
                         f"cannot move {agent_id!r} from {old.value} to {new_state.value}")
             if new_state is old:
+                if not old.is_contained:
+                    return record.snapshot()
+                # A repeat containment request at the SAME contained state is
+                # a new incident (Phase 7): new time and sequence number, and
+                # audited, so a recovery token issued, or a recovery started,
+                # before it does not cover it - here or after a restart.
+                record.state_changed_at = utc_now()
+                record.state_reason = reason
+                record.containment_seq = self._next_containment_seq()
+                self._publish(Event(EventType.AGENT_STATE_CHANGED, agent_id=agent_id, data={
+                    "from": old.value, "to": new_state.value, "reason": reason,
+                    "repeat_containment": True,
+                }))
                 return record.snapshot()
             record.state = new_state
             record.state_changed_at = utc_now()
             record.state_reason = reason
+            if new_state.is_contained:
+                record.containment_seq = self._next_containment_seq()
             self._publish(Event(EventType.AGENT_STATE_CHANGED, agent_id=agent_id, data={
                 "from": old.value, "to": new_state.value, "reason": reason,
             }))
@@ -428,12 +555,19 @@ class Supervisor:
 
     def _release_agent(self, capability: object, agent_id: str, new_state: AgentState,
                        reason: str, data: Mapping[str, Any], *,
-                       contained_not_after: Any = None) -> AgentRecord:
+                       contained_not_after: Any = None,
+                       contained_seq_not_after: int | None = None) -> AgentRecord:
         """Release a contained agent. Only for the authorized Recovery Manager.
+
+        ``contained_not_after`` (a time) and ``contained_seq_not_after`` (a
+        containment sequence number) bound the containment the authorization
+        covers; a containment recorded after EITHER bound is refused.
 
         Raises:
             UnauthorizedRecoveryError: wrong/missing capability, agent not
                 contained, or an invalid target state.
+            StaleRecoveryAuthorizationError: the containment is newer than
+                the authorization covers.
         """
         with self._lock:
             self._require_running()
@@ -447,7 +581,9 @@ class Supervisor:
                 raise UnauthorizedRecoveryError(f"agent {agent_id!r} is not contained")
             # Checked under the same lock as the release: containment applied
             # after the authorization was issued is not covered by it.
-            if contained_not_after is not None and record.state_changed_at > contained_not_after:
+            if newer_than_authorization(record.state_changed_at, record.containment_seq,
+                                        not_after=contained_not_after,
+                                        seq_not_after=contained_seq_not_after):
                 raise StaleRecoveryAuthorizationError(
                     f"agent {agent_id!r} was contained again ({old.value}) after the "
                     f"recovery authorization was issued")

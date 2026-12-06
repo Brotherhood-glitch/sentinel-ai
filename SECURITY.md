@@ -83,10 +83,15 @@ Rules that keep this predictable:
 * **Idempotent.** Completed actions are remembered per agent: repeated or
   concurrent emergency signals never revoke or terminate twice and produce
   one state change. Failed actions are retried on the next signal.
-* **Never relaxes.** QUARANTINE requested for a LOCKED agent changes nothing.
+* **Never relaxes.** QUARANTINE requested for a LOCKED agent does not lower
+  anything. It is still recorded as a new containment **incident** (see
+  Recovery step 6), like any repeat request.
 * **Survives restarts.** On start the supervisor replays the verified audit
   log; QUARANTINED / LOCKED / MONITORED agents keep that state when they
-  register again, including containment that only took effect as a hold.
+  register again, including containment that only took effect as a hold or
+  as an interceptor fallback hold. A restored state keeps the time of the
+  agent's **latest** containment incident recorded in the log (Phase 7), so
+  a token signed before any of them stays stale after a restart.
 
 ### Recovery
 
@@ -111,16 +116,130 @@ Every request must pass, in order (the first failure is audited as
    token's `issued_at_ms`** (operator's clock) **and no later than the moment
    `recover()` started** (this host's clock). A newer containment, such as an
    emergency applied after the token was signed or while recovery is
-   running, is refused as `recovery.stale_authorization`; sign a new token
-   after reviewing the new incident. This is checked three times: before any
-   work, again under the supervisor lock at the moment of release, and for
-   the engine's hold (a newer hold is kept even if the older state is
-   released). The comparison errs towards refusing: `issued_at_ms` is the
-   signing time **truncated** to whole milliseconds, while containment times
-   are recorded in microseconds, so a token signed in the same millisecond
-   as the containment counts as older than it and is refused. If the newer
-   containment is only detected at the release step, the token's nonce is
-   already consumed (harmless: the token is stale anyway).
+   running, is refused as `recovery.stale_authorization`, or - if only a
+   hold is newer - the hold is kept; sign a new token after reviewing the
+   new incident. "Containment" here means every containment **incident**
+   (defined below), including a repeat at the same or a lower level and an
+   interceptor fallback hold. This is checked before any work, again under
+   the supervisor lock at the moment the state is released, and for each
+   hold (the engine's hold and any fallback hold) under that hold's lock at
+   the moment it is lifted: a newer hold is kept even if the older state is
+   released. If the newer containment is only detected at the release
+   step, the token's nonce is already consumed (harmless: the token is stale
+   anyway).
+
+   **Precision of the first bound (`issued_at_ms`).** The rule is exact as
+   stated: a containment whose *recorded* time is later than `issued_at_ms`
+   is refused; one recorded at or before it (equality included) is covered.
+   The recorded times are not exact, and the errors do not all point the
+   same way:
+
+   - `issued_at_ms` is the signing time **truncated** to whole milliseconds,
+     and containment times are recorded in microseconds. This errs towards
+     **refusing**: a token signed in the same millisecond as the
+     containment, but after it, usually counts as older and is refused.
+   - Containment times come from this host's clock, which can only record
+     a time to its own **resolution**: about 1 µs on Linux and on Windows
+     with Python 3.13 or later, but up to **15.6 ms on Windows with Python
+     3.10-3.12** (the system clock advances in ticks of 15.625 ms by
+     default; ticks are finer while a program on the machine requests a
+     higher timer resolution). A containment is recorded at the start of
+     its tick, i.e. up to one tick *earlier* than it happened. This errs
+     towards **accepting**.
+
+   The remaining exposure: with synchronized clocks, a containment that
+   happens **after** the operator signed, but within one host clock tick of
+   the signing moment, can be recorded no later than `issued_at_ms` and is
+   then covered by the token. On Windows with Python 3.10-3.12 that window
+   is up to 15.6 ms; elsewhere it is about 1 µs. (If the token is signed on
+   the same coarse-clock host, a containment in the same tick as the signing
+   is covered only when the tick starts exactly on a whole millisecond.)
+   This exposure only concerns containment applied **before** `recover()`
+   starts; containment after that is ordered by the containment sequence
+   number below. It is much smaller than the clock-offset exposure already
+   accepted under "Unverified assumptions" (tokens up to 30 s in the
+   future), and is a limitation of the timestamp rule, not a change to it.
+
+   **Containment incidents (Phase 7).** Each of the following is one
+   incident. It takes a new time (this host's clock) **and** a new
+   containment sequence number, even when the agent's level does not
+   change:
+
+   - every `ContainmentEngine.apply()` request (`quarantine()`,
+     `emergency()`, automatic containment), including a repeat at the same
+     level and a request at a lower level (the hold's level never goes
+     down; the incident still renews the hold's time and number);
+   - `Supervisor.escalate_agent()` to a contained state: to a more
+     restrictive one, or again to the **same** contained state (then
+     audited as `agent.state_changed` with `repeat_containment: true`).
+     A request for a *less* restrictive state is refused with
+     `UnauthorizedRecoveryError`, as before; use the containment engine to
+     report a new incident at any level;
+   - every interceptor **fallback hold** (set when the containment engine
+     itself raises; see below);
+   - registering an agent whose contained state was restored from the
+     audit log (it predates any recovery started afterwards).
+
+   Operations that are not new incidents take no number: allowed
+   operations, and operations denied *because* the agent is contained,
+   unless the configured containment policy triggers containment again for
+   them (then it is an incident).
+
+   **Ordering guarantee for the second bound.** "After `recover()` started"
+   is not judged by wall-clock time alone. `recover()` reads the current
+   sequence number before anything else, and any incident with a larger
+   number is newer, even when its timestamp is **equal to** the start time
+   (coarse clocks: up to 15.6 ms on Windows with Python 3.10-3.12) or reads
+   earlier. The timestamp comparisons remain in force as well. If an
+   incident's time or number is missing (inconsistent metadata), it counts
+   as newer: refused, or its hold kept (fail closed). The first bound
+   (`issued_at_ms`) is unchanged: the operator's machine has no access to
+   this host's sequence numbers, so it stays a wall-clock comparison with
+   the precision described above.
+
+   **What is atomic.** The state check and the state release happen under
+   the supervisor lock, and every incident that changes the agent's state
+   is recorded under that lock, so an incident is either seen by the check
+   (refused) or happens after the release (it contains the agent again).
+   Each hold is checked and lifted under its own lock, and every incident
+   records its hold under that lock, so a hold renewed after `recover()`
+   started is never lifted by it. The state release and the hold releases
+   are **separate** steps: an incident that only renews a hold (for example
+   a repeat QUARANTINE of a QUARANTINED agent) and lands after the
+   pre-release check releases the older *state*, keeps the newer hold, and
+   `recover()` returns with the note "a newer containment was applied
+   during recovery and remains in force". The agent stays denied
+   throughout; `recovery.completed` records the effective state (e.g.
+   `quarantined`), and a restart restores it.
+
+   **Lifecycle of the sequence number.** It is kept in memory by one
+   `Supervisor` object and is never written to the audit log or to tokens.
+   `stop()` followed by `start()` on the **same** object keeps it (and keeps
+   agent records, holds and fallback holds); a recovery is refused while
+   the supervisor is stopped. A **new** `Supervisor` object (in practice, a
+   process restart) starts from zero: agents restored from the audit log
+   take a fresh number when they are registered, which precedes any
+   recovery started afterwards, and the restored state keeps the **time**
+   of the latest incident recorded in the log (`containment.applied` and
+   `containment.fallback_hold` carry it as `incident_at`). Engine holds and
+   fallback holds are not restored as holds; the containment they caused
+   is restored as the agent's state. If the log does not establish when the
+   agent was last contained (an unreadable time), the restored state takes
+   the registration time instead, so every token signed before the restart
+   is stale (fail closed). Ordering across a restart is therefore only as
+   trustworthy as the audit log: see "Other" under Known limitations
+   (deleting or rolling back both the log and its anchor is not detected).
+
+   **Interceptor fallback holds.** If `ContainmentEngine.apply()` raises,
+   the interceptor holds the agent at the requested level through a
+   fallback hold kept by the **supervisor** (so every `Interceptor` sees
+   it). The hold is set in memory first, then audited as
+   `containment.fallback_hold` (restored as a contained state after a
+   restart). It is lifted only by an authorized recovery that covers it,
+   under the same rules as the engine's hold; a recovery that does not
+   cover it keeps it, and a completed recovery of another agent never
+   touches it. If the audit write fails, the in-memory hold still denies
+   the agent but is not restored after a restart (see Known limitations).
 
    In practice an operator signs seconds or minutes after the incident, so
    this only affects **automation that contains an agent and signs a token
@@ -249,7 +368,18 @@ own). Test files: `tests/adversarial/test_phase7_regressions.py`,
 | F2 | High | Deleting, emptying or truncating the audit log let Sentinel restart with no history: contained agents came back ACTIVE | Anchor file `<log>.anchor` (newest seq + hash, HMAC-authenticated in HMAC mode) written after every append; start refused if the log is missing, shorter, or does not match it | truncation, emptying, deletion, replacement, forged anchor, corrupt anchor |
 | F2b | High | (Found by the new tests.) Deleting the anchor **and** truncating the log still restarted the agent as ACTIVE | A new log gets a seq-0 anchor before its first record; a non-empty log without an anchor is refused | `test_anchor_deletion_*`, `test_new_log_is_anchored_before_its_first_record`, crash-window test |
 | F4 | Medium | A failure while recording behaviour history escaped as a raw exception | Audited as `security.alert` (`detection.history_unavailable`); the operation is denied (`fail_closed.internal_error`) | `test_F4_*` |
-| F5 | High | A token signed before a newer containment (e.g. an emergency during recovery) released the agent (40/40 race runs) | Recovery step 6 above | `test_phase7_recovery.py` (19 + 1 xfail) incl. a 40-iteration concurrency test |
+| F5 | High | A token signed before a newer containment (e.g. an emergency during recovery) released the agent (40/40 race runs) | Recovery step 6 above | `test_phase7_recovery.py` (30 + 1 xfail) incl. a 40-iteration concurrency test |
+| F5b | High | On a coarse host clock (Windows, Python 3.10-3.12) an emergency during recovery could carry the **same** time as the start of `recover()` and was released (CI failures; reproduced with a simulated clock) | Containment sequence number (Recovery step 6, "Ordering guarantee") | `test_phase7_recovery.py`: `test_coarse_clock_*`, `test_concurrent_emergency_after_recovery_start_refused_by_sequence_alone` |
+| F5c | High | A repeat containment at the same or a lower level took no new time or number: a token signed before it, or a recovery already running, released the agent; a restart forgot it | Every request is an incident (Recovery step 6, "Containment incidents"); restored states keep the latest incident time | `test_phase7_incidents.py` (Stages 1-2) |
+| F5d | High | Interceptor fallback holds had no time or number, were private to one `Interceptor`, were cleared by **any** completed recovery and were lost on restart | Supervisor-owned fallback holds, checked and lifted like engine holds, audited as `containment.fallback_hold` (Recovery step 6, "Interceptor fallback holds") | `test_phase7_incidents.py` (Stages 3-4) |
+
+F5c and F5d were checked differently from the rows above: the new tests
+were run against the previous implementation (an isolated copy). 37 of the
+59 failed on behaviour (e.g. the agent ended released, or a fallback hold
+was cleared), 12 failed only because the new internal API did not exist
+yet, and 10 (guards against over-correction) passed on both. The 15.6 ms
+Windows clock is **simulated** in these tests; they have not been run on
+Windows with Python 3.10-3.12 locally.
 | F6 | Medium | Injections encoded as hex, URL-encoding, HTML entities, base64-in-base64 or dot-separated letters were missed | Decoded views are scanned like the original; a hit also counts as obfuscation | `test_F6_*`, incl. a benign-encoded-text false-positive guard |
 | F8 | Low | Luhn-valid reference numbers starting with 0/1 were flagged as payment cards | Card numbers must start with 2-6 | `test_F8_*` |
 | F9 | Low | Ollama adapter accepted a non-object `message` as an empty reply | Raised as `MalformedResponseError`, audited | `test_F9_*` |
@@ -277,6 +407,7 @@ an anchor cannot be distinguished from one whose anchor was deleted.
 | Audit retention / rotation (`audit.retention_days` validated, not enforced) | later |
 | External anchoring of the audit chain | later |
 | Persistent activity history (currently in memory; lost on restart) | later |
+| Incident-bound recovery tokens (the token names the incident it covers, removing the remaining clock dependence of the first bound) - a design option only; it would change the token format (`srt1`) | not scheduled |
 
 `recommended_action` values are still only recorded. Automatic containment
 comes exclusively from the configured containment policy described above.
@@ -507,6 +638,23 @@ cannot silently drift from the code.
   (and recorded in the audit log for restarts), but other code that reads
   `agent.state` directly will see the old state.
 - **Holds are per supervisor**; nothing is shared between processes.
+- **A hold-only incident during recovery releases the older state.** An
+  incident that only renews a hold (see Recovery step 6, "What is atomic")
+  and lands after the pre-release check does not stop the release of the
+  agent's older *state*: the newer hold is kept and still denies the
+  agent, but code that reads `agent.state` directly sees MONITORED (or
+  ACTIVE) until a new incident or a restart.
+- **Incidents that could not be audited are not restored after a
+  restart.** An incident whose audit write failed (a `containment.applied`
+  reported with `audited: false`, or a fallback hold whose
+  `containment.fallback_hold` record failed) is enforced in memory until
+  the process ends, but a restart does not know about it. If the audit log
+  cannot be written, recovery is also refused (the audit log must verify
+  and not be sealed).
+- **Sequence numbers are per `Supervisor` object.** They are not
+  persisted; across a restart, ordering relies on the incident **times**
+  recorded in the audit log (with the clock assumptions below) and on the
+  integrity of the log and its anchor.
 
 ### Text-based URL and destination detection
 - Destinations are recognised only as an explicit `destination` value or a
@@ -594,7 +742,8 @@ cannot silently drift from the code.
   Operator clock **ahead** (up to the 30 s tolerance): a containment applied
   between the real signing time and the call to `recover()` is covered by the
   token (known gap, tested as xfail). Containment applied **after**
-  `recover()` started is always refused, whatever the operator's clock.
+  `recover()` started is always refused (or its hold kept), whatever the
+  operator's clock.
 - **Redaction and protected-data patterns** are regex-based and cannot
   recognise every secret format.
 - **Inputs** are not scanned for protected data (users may legitimately
@@ -611,7 +760,8 @@ protection may not hold either.
 | Assumption | What breaks if it is false |
 |---|---|
 | **The operator's machine and the supervised host keep accurate, synchronized clocks** (e.g. NTP). Tokens are accepted up to 30 s "in the future"; staleness is judged at millisecond precision from the operator's `issued_at_ms` | Clock ahead: a token can cover a containment applied after it was really signed (see Known limitations). Clock behind: valid tokens are refused. Large offsets: tokens refused as `not_yet_valid` / `expired` |
-| **The host's clock does not jump backwards** while Sentinel runs or between restarts | Containment and recovery times are compared as wall-clock times; a backwards jump can make a newer containment look older than a token |
+| **The host clock's resolution is small compared with the time between an operator signing a token and any later containment** (about 1 µs on Linux and on Windows with Python 3.13+, up to 15.6 ms on Windows with Python 3.10-3.12) | A containment recorded within one clock tick after the real signing moment can be recorded as no later than the token's `issued_at_ms` and be covered by it (see Recovery step 6, "Precision of the first bound") |
+| **The host's clock does not jump backwards** while Sentinel runs or between restarts | Containment times are compared with the token's `issued_at_ms` as wall-clock times, also for states restored after a restart; a backwards jump can make a newer containment look older than a token. (An incident after `recover()` started, at any level and including fallback holds, is ordered by the containment sequence number, not the clock: the release is refused or the newer hold kept, whatever the clock reads.) |
 | **The supervised agent cannot write to Sentinel's audit log, anchor, configuration or package files** (OS permissions) | Every audit residual above becomes reachable; config edits take effect at the next restart |
 | **`SENTINEL_AUDIT_HMAC_KEY` and the operator's private key are not readable by the agent** | Forged audit chains and anchors (HMAC key); forged recovery tokens (private key) |
 | **One Sentinel process writes each audit file** | Concurrent writers seal each other's logger or interleave records |

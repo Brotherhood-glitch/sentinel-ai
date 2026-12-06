@@ -101,6 +101,9 @@ class EventType(str, Enum):
     SECURITY_ALERT = "security.alert"
     # Containment and recovery (Phase 4)
     CONTAINMENT_APPLIED = "containment.applied"
+    #: The interceptor's last-resort hold, set when the containment engine
+    #: itself raised (Phase 7). Replayed at start like ``containment.applied``.
+    CONTAINMENT_FALLBACK = "containment.fallback_hold"
     OPERATION_CANCELLED = "operation.cancelled"
     PROCESS_STARTED = "process.started"
     RECOVERY_DENIED = "recovery.denied"
@@ -124,6 +127,12 @@ class AgentRecord:
     state_changed_at: datetime = field(default_factory=utc_now)
     state_reason: str = "registered"
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: The supervisor's containment sequence number of this agent's latest
+    #: containment incident (0 = never contained in this process). Unlike
+    #: ``state_changed_at`` it is strictly increasing within one ``Supervisor``
+    #: object, so two incidents are never "equal". A repeat incident at the
+    #: same state also takes a new number (and a new ``state_changed_at``).
+    containment_seq: int = 0
 
     def snapshot(self) -> "AgentRecord":
         """Return a detached copy safe to hand to callers."""
@@ -135,6 +144,7 @@ class AgentRecord:
             state_changed_at=self.state_changed_at,
             state_reason=self.state_reason,
             metadata=MappingProxyType(dict(self.metadata)),
+            containment_seq=self.containment_seq,
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -18,8 +18,9 @@ engine's ``risk.threshold`` rule, and reaches containment only through the
 deterministic :class:`~sentinel.containment.ContainmentPolicy` (which ignores
 detector "recommended actions").
 
-Containment holds: the policy engine is given the *stricter* of the agent's
-recorded state and the containment engine's hold, so a failed state change
+Containment holds: the policy engine is given the *strictest* of the agent's
+recorded state, the containment engine's hold and any fallback hold (kept by
+the supervisor, set when the engine itself raised), so a failed state change
 can never leave a contained agent with tool access.
 
 Fail-closed rules:
@@ -186,8 +187,11 @@ class Interceptor:
         elif containment is not supervisor.containment:
             raise ConfigError("containment engine belongs to a different supervisor")
         self._containment: ContainmentEngine = containment
-        #: Last-resort holds if the containment engine itself raised.
-        self._fallback_holds: dict[str, ContainmentLevel] = {}
+        # Last-resort ("fallback") holds, used if the containment engine itself
+        # raises, are kept by the SUPERVISOR (Phase 7): every Interceptor sees
+        # them, each one is a containment incident with its own time and
+        # sequence number, and only an authorized recovery that covers it can
+        # lift it. A recovery does not clear them through this event.
         # After an AUTHORIZED recovery (an internal event no agent can emit),
         # start the agent's behaviour history afresh. Otherwise the denials it
         # received while contained would immediately re-quarantine it.
@@ -196,7 +200,6 @@ class Interceptor:
     def _on_recovery(self, event: Any) -> None:
         if event.agent_id:
             self._detection.tracker.clear(event.agent_id)
-            self._fallback_holds.pop(event.agent_id, None)
 
     @property
     def containment(self) -> ContainmentEngine:
@@ -406,18 +409,17 @@ class Interceptor:
     # Containment                                                        #
     # ------------------------------------------------------------------ #
     def _held_level(self, agent_id: str) -> ContainmentLevel | None:
+        fallback = self._sup._fallback_hold(agent_id)
         levels = [lvl for lvl in (self._containment.hold(agent_id),
-                                  self._fallback_holds.get(agent_id)) if lvl is not None]
+                                  _STATE_LEVEL[fallback[0]] if fallback else None)
+                  if lvl is not None]
         return max(levels, key=lambda lvl: lvl.rank) if levels else None
 
     def _effective_state(self, agent_id: str, recorded: AgentState) -> AgentState:
         state = self._containment.effective_state(agent_id, recorded)
-        fallback = self._fallback_holds.get(agent_id)
-        if fallback is not None:
-            held = (AgentState.LOCKED if fallback is ContainmentLevel.EMERGENCY
-                    else AgentState.QUARANTINED)
-            if held.level > state.level:
-                state = held
+        fallback = self._sup._fallback_hold(agent_id)
+        if fallback is not None and fallback[0].level > state.level:
+            state = fallback[0]
         return state
 
     def _contain(self, op: Operation, risk: Any) -> tuple[Any, tuple[Reason, ...]] | None:
@@ -436,10 +438,12 @@ class Interceptor:
             result = self._containment.apply(op.agent_id, verdict.level, verdict.reason,
                                              trigger="automatic", context=context)
         except Exception as exc:  # noqa: BLE001
-            self._fallback_holds[op.agent_id] = max(
-                verdict.level, self._fallback_holds.get(op.agent_id, verdict.level),
-                key=lambda lvl: lvl.rank)
             detail = f"{type(exc).__name__}: {exc}"
+            # In memory first (cannot be lost to an audit failure), then
+            # audited as containment.fallback_hold (restored after a restart).
+            self._sup._set_fallback_hold(op.agent_id, _LEVEL_STATE[verdict.level], {
+                "reason": verdict.reason, "error": detail, "trigger": "automatic",
+                "context": context})
             try:
                 self._sup._record_system_alert({"rule_id": "containment.engine_error",
                                                 "agent_id": op.agent_id, "error": detail,
@@ -524,6 +528,12 @@ class Interceptor:
                     "fail_closed.audit_unavailable",
                     f"decision could not be audited ({type(exc).__name__}: {exc})"),))
         return dataclasses.replace(decision, lifecycle=decision.lifecycle + (Stage.AUDITED,))
+
+
+#: Containment level <-> the agent state a fallback hold enforces.
+_LEVEL_STATE = {ContainmentLevel.QUARANTINE: AgentState.QUARANTINED,
+                ContainmentLevel.EMERGENCY: AgentState.LOCKED}
+_STATE_LEVEL = {state: level for level, state in _LEVEL_STATE.items()}
 
 
 class _Deny(Exception):

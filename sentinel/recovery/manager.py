@@ -14,11 +14,26 @@ raises :class:`~sentinel.exceptions.RecoveryDeniedError` with a specific code.
 5. **The agent is actually contained.**
 6. **Not stale** (Phase 7). The token only covers containment recorded no
    later than the token's ``issued_at_ms`` (operator's clock) and no later
-   than the moment this recovery started (this machine's clock); anything
-   newer is refused as ``recovery.stale_authorization``. Checked here, again
+   than the moment this recovery started (this machine's clock, plus this
+   supervisor's strictly increasing containment sequence number, so a
+   containment in the same clock tick as the start is still ordered
+   correctly); anything newer is refused as
+   ``recovery.stale_authorization``. "Containment" means every containment
+   incident: each ``ContainmentEngine.apply()`` (also a repeat at the same or
+   a lower level), each ``escalate_agent`` to a contained state (also again
+   to the same one) and each interceptor fallback hold; one with a missing
+   time or sequence number counts as newer (fail closed). Checked here, again
    by the supervisor under its lock at the moment of release, and for the
-   containment engine's hold (a newer hold is kept). A token signed in the
-   same millisecond as the containment is refused.
+   containment engine's hold and any fallback hold under that hold's lock
+   when it is lifted (a newer hold is kept). The ``issued_at_ms``
+   bound is a wall-clock comparison of recorded times: a containment
+   recorded at or before ``issued_at_ms`` is covered. ``issued_at_ms`` is
+   truncated to whole milliseconds, so a token signed in the same
+   millisecond as the containment, after it, usually reads as older and is
+   refused; but this host's clock records a containment at the start of its
+   clock tick (up to ~15.6 ms early on Windows with Python 3.10-3.12), so a
+   containment within one tick after the signing can be covered. See
+   SECURITY.md, Recovery step 6, "Precision of the first bound".
 7. **Security configuration validated.** The audit log (chain and anchor)
    verifies and is not sealed, and the configuration files on disk still
    load, validate, and match the running configuration's fingerprints.
@@ -54,7 +69,7 @@ from sentinel.core.config import (
     read_yaml,
 )
 from sentinel.core.models import AgentState, EventType, utc_now, validate_agent_id
-from sentinel.core.supervisor import Supervisor
+from sentinel.core.supervisor import Supervisor, newer_than_authorization
 from sentinel.exceptions import (
     RecoveryDeniedError,
     SentinelError,
@@ -139,6 +154,11 @@ class RecoveryManager:
         def deny(code: str, msg: str) -> RecoveryDeniedError:
             return RecoveryDeniedError(f"recovery.{code}", msg)
 
+        # The containment sequence is read BEFORE the clock: any containment
+        # recorded after this point gets a larger number, so it is refused
+        # even when its wall-clock time equals ``started`` (coarse clocks,
+        # e.g. ~15.6 ms on Windows before Python 3.13) or reads earlier.
+        started_seq = self._sup._current_containment_seq()
         started = utc_now()
 
         # 1. Not from inside a supervised tool call.
@@ -166,17 +186,29 @@ class RecoveryManager:
             raise deny("unknown_agent", "agent is not registered") from None
         engine = self._sup.containment
         held = engine.hold(agent_id) if engine is not None else None
-        if not record.state.is_contained and held is None:
+        fallback = self._sup._fallback_hold(agent_id)
+        if not record.state.is_contained and held is None and fallback is None:
             raise deny("not_contained", f"agent is {record.state.value}; nothing to recover")
         # 6. The authorization only covers containment the operator could have
         #     reviewed: applied before the token was issued (millisecond
         #     precision; depends on the operator's clock) and before this
-        #     recovery started. (Phase 7 fix: a token must not release a NEWER,
-        #     e.g. emergency, containment.)
+        #     recovery started - by time AND by containment sequence number,
+        #     which orders containments exactly where times tie. (Phase 7 fix:
+        #     a token must not release a NEWER, e.g. emergency, containment.)
+        #     Every containment incident counts, including a repeat at the same
+        #     or a lower level and an interceptor fallback hold; missing time or
+        #     sequence metadata counts as newer (fail closed).
         not_after = min(datetime.fromtimestamp(auth.issued_at_ms / 1000, timezone.utc),
                         started)
-        hold_changed = engine.hold_changed_at(agent_id) if engine is not None else None
-        if (record.state.is_contained and record.state_changed_at > not_after) or                 (hold_changed is not None and hold_changed > not_after):
+        bounds = {"not_after": not_after, "seq_not_after": started_seq}
+        if ((record.state.is_contained
+                and newer_than_authorization(record.state_changed_at,
+                                             record.containment_seq, **bounds))
+                or (held is not None
+                    and newer_than_authorization(engine.hold_changed_at(agent_id),
+                                                 engine.hold_changed_seq(agent_id), **bounds))
+                or (fallback is not None
+                    and newer_than_authorization(fallback[1], fallback[2], **bounds))):
             raise deny("stale_authorization",
                        "the agent was contained again after this recovery token was "
                        "issued; review the new incident and sign a new token")
@@ -195,7 +227,8 @@ class RecoveryManager:
             try:
                 self._sup._release_agent(self._capability, agent_id, target,
                                          f"authorized recovery by {auth.operator}", data,
-                                         contained_not_after=not_after)
+                                         contained_not_after=not_after,
+                                         contained_seq_not_after=started_seq)
             except StaleRecoveryAuthorizationError as exc:
                 raise deny("stale_authorization", str(exc)) from None
             except Exception as exc:  # noqa: BLE001 - not recorded -> not released
@@ -205,10 +238,18 @@ class RecoveryManager:
         else:
             notes.append("agent state was not contained; only the containment hold "
                          "was lifted")
+        # Each hold is checked again, under its own lock, at the moment it is
+        # lifted: one set or renewed after recovery started is KEPT.
+        kept = False
         if engine is not None:
-            if not engine._release_hold(self._capability, agent_id, not_after=not_after):
-                notes.append("a newer containment was applied during recovery and "
-                             "remains in force")
+            if not engine._release_hold(self._capability, agent_id, **bounds):
+                kept = True
+        if not self._sup._release_fallback_hold(self._capability, agent_id, **bounds):
+            kept = True
+        if kept:
+            notes.append("a newer containment was applied during recovery and "
+                         "remains in force")
+        if engine is not None:
             for integ in engine.integrations:
                 try:
                     integ.on_recovery(agent_id)
@@ -217,10 +258,7 @@ class RecoveryManager:
             if engine.integrations:
                 notes.append("revoked credentials are not restored; re-provision them")
         result = RecoveryResult(agent_id=agent_id, from_state=from_state,
-                                to_state=(engine.effective_state(
-                                    agent_id, self._sup.get_agent(agent_id).state)
-                                    if engine is not None
-                                    else self._sup.get_agent(agent_id).state).value,
+                                to_state=self._effective_state(agent_id).value,
                                 operator=auth.operator, nonce=auth.nonce, notes=tuple(notes))
         try:
             self._sup._record_internal(EventType.RECOVERY_COMPLETED, agent_id,
@@ -231,6 +269,19 @@ class RecoveryManager:
         return result
 
     # ------------------------------------------------------------------ #
+    def _effective_state(self, agent_id: str) -> AgentState:
+        """The agent's state after recovery: the strictest of its recorded
+        state, the engine's hold and any fallback hold still in force. This is
+        what ``recovery.completed`` records (and a restart restores)."""
+        state = self._sup.get_agent(agent_id).state
+        engine = self._sup.containment
+        if engine is not None:
+            state = engine.effective_state(agent_id, state)
+        fallback = self._sup._fallback_hold(agent_id)
+        if fallback is not None and fallback[0].level > state.level:
+            state = fallback[0]
+        return state
+
     def _target_state(self, auth: RecoveryAuthorization) -> AgentState:
         configured = _STATE_ORDER[self._settings.restore_state]
         if auth.restore_state is None:

@@ -45,6 +45,76 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
 - The empty `docs/` directory.
 
 #### Fixed
+- **Security (recovery, fail-open on equal timestamps):** a containment
+  applied while `recover()` was running, with the same recorded time as the
+  start of `recover()`, was treated as covered by the token, so the newer
+  (e.g. emergency) containment was released. CI failed two recovery tests
+  on Windows with Python 3.10, 3.11 and 3.12. Equal timestamps from a
+  coarse system clock are the identified probable cause: the failures were
+  reproduced locally by simulating a coarse host clock, not on those
+  interpreters.
+  Containment incidents are now also ordered by a strictly increasing,
+  process-local (in-memory) containment sequence number, and an incident
+  numbered after `recover()` started is refused
+  (`recovery.stale_authorization`) or its hold kept, whatever its
+  timestamp. The token's `issued_at_ms` boundary is
+  unchanged. `AgentRecord` gains `containment_seq`; `ContainmentEngine`
+  gains `hold_changed_seq()`. New regression tests in
+  `tests/integration/test_phase7_recovery.py`: deterministic tests using a
+  controlled coarse clock and, for concurrent containment, threads
+  synchronized by events at fixed points inside `recover()`; plus one
+  stress test (`test_token_time_boundary_stress_concurrent_emergency_after_signing`)
+  whose thread interleaving is not deterministic and which exercises the
+  token-time boundary, not the sequence number.
+- **Security (recovery, repeat containment):** a containment request at the
+  same or a lower level than the agent's current containment took no new
+  time or sequence number, so a token signed before it, or a recovery
+  already running, released the agent, and a restart forgot it. Every
+  `ContainmentEngine.apply()` request is now a new incident (new hold time
+  and number; the hold's level never decreases), and
+  `Supervisor.escalate_agent()` to the same contained state is a recorded
+  incident (`agent.state_changed` with `repeat_containment: true`). A
+  request for a less restrictive state through `escalate_agent` is still
+  refused with `UnauthorizedRecoveryError`.
+- **Security (recovery, restart):** a restored contained state now keeps the
+  time of the agent's **latest** containment incident in the audit log
+  (`containment.applied` records carry `incident_at`), not only of its last
+  level change. If that time cannot be read, the registration time is used
+  (fail closed).
+- **Security (interceptor fallback holds):** the last-resort hold used when
+  the containment engine raises had no time or sequence number, was private
+  to one `Interceptor`, was cleared by **any** completed recovery of the
+  agent (even one that started before it), and was lost on restart. It is
+  now kept by the supervisor (seen by every `Interceptor`), is a numbered,
+  timed incident, is audited as the new `containment.fallback_hold` event
+  (restored as a contained state after a restart), and is lifted only by an
+  authorized recovery that covers it, under the same rules as the engine's
+  hold. `recovery.completed` records the effective state including it.
+- **Fail closed on inconsistent recovery metadata:** a hold, fallback hold
+  or contained state whose time or sequence number is missing counts as
+  newer than any authorization (refused, or the hold kept).
+- `Sentinel.agent_state()` did not include fallback holds; it now returns
+  the strictest of the recorded state, the engine's hold and any fallback
+  hold.
+- New tests `tests/integration/test_phase7_incidents.py` (59): deterministic
+  (frozen host clock; threads released by events at fixed points) for
+  same/lower-level re-containment after signing and during recovery,
+  concurrent re-containment, harmless operations, inconsistent metadata,
+  stop/start versus a new `Supervisor`, restart restoration and replay, and
+  fallback holds (engine failing before and during `apply()`, created
+  before/after signing, after recovery starts, just before the final
+  release, concurrently, multiple `Interceptor`s, restart, audit failure);
+  plus one stress test (`test_STRESS_racing_same_level_recontainment_never_releases`).
+  Run against the previous implementation, 37 failed on behaviour and 12
+  only on the missing internal API; 10 pass on both.
+- SECURITY.md: corrected the statement that the recovery timestamp
+  comparison always errs towards refusing. Token truncation errs towards
+  refusing, but the host clock's resolution (up to 15.6 ms on Windows with
+  Python 3.10-3.12) errs towards accepting; the remaining exposure is
+  documented. The `issued_at_ms` boundary is unchanged.
+- `test_successful_recovery_moves_state_time_forward` compared two
+  real-clock readings strictly, which fails when both readings are equal;
+  it now uses a controlled clock.
 - `examples/containment_demo.py` could sign its recovery token in the same
   millisecond as the containment and be refused as stale; it now waits
   until the clock has passed the containment's millisecond.
