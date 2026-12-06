@@ -147,9 +147,10 @@ class Sentinel:
         return self._supervisor.register_agent(agent_id, name=name)
 
     def agent_state(self, agent_id: str) -> AgentState:
-        """The state enforced for an agent (recorded state or containment hold)."""
+        """The state enforced for an agent: the strictest of its recorded state,
+        the containment engine's hold and any interceptor fallback hold."""
         recorded = self._supervisor.get_agent(agent_id).state
-        return self._containment.effective_state(agent_id, recorded)
+        return self._interceptor._effective_state(agent_id, recorded)
 
     # ---------------------------------------------------------- inspection --
     def inspect(self, agent_id: str, content: Any, *, kind: str = "input") -> Decision:

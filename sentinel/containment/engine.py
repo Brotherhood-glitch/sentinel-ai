@@ -26,8 +26,11 @@ Safety properties:
 * **Idempotent.** Actions that succeeded are remembered per agent and never
   repeated: repeated emergency signals do not revoke twice or kill twice.
   Actions that *failed* are retried on the next signal.
-* **Never relaxes.** Asking for QUARANTINE on a LOCKED agent changes nothing.
-  Only the Recovery Manager (with a verified authorization) can lift a hold.
+* **Never relaxes.** Asking for QUARANTINE on a LOCKED agent does not lower
+  the level. It is still recorded as a new incident (new time and
+  containment sequence number), like any repeat request, so a recovery
+  authorization that predates it does not cover it. Only the Recovery
+  Manager (with a verified authorization) can lift a hold.
 * **Scope.** Only connected integrations and processes started through
   :class:`~sentinel.containment.processes.ProcessSupervisor` are affected.
   Sentinel cannot shut down remote AI provider infrastructure.
@@ -46,7 +49,7 @@ from sentinel.containment.policy import ContainmentLevel, ContainmentPolicy, Con
 from sentinel.containment.processes import ProcessSupervisor
 from sentinel.core.models import AgentState, EventType, utc_now
 from sentinel.core.operations import OperationKind
-from sentinel.core.supervisor import Supervisor
+from sentinel.core.supervisor import Supervisor, newer_than_authorization
 from sentinel.exceptions import ContainmentError, UnauthorizedRecoveryError
 
 #: The agent state each containment level corresponds to.
@@ -135,8 +138,13 @@ class ContainmentEngine:
         #: operation never wait behind a slow containment action.
         self._holds_lock = threading.Lock()
         self._holds: dict[str, ContainmentLevel] = {}
-        #: When each hold was last set or raised (for stale-recovery checks).
+        #: When each hold's latest containment incident was recorded (every
+        #: apply() is one, even if the level did not rise; for stale-recovery
+        #: checks).
         self._hold_times: dict[str, Any] = {}
+        #: The supervisor's containment sequence number of each hold's latest
+        #: incident (exact ordering; times can tie on coarse clocks).
+        self._hold_seqs: dict[str, int] = {}
         self._done: dict[str, set[str]] = {}
         supervisor._attach_containment(self)
 
@@ -158,9 +166,14 @@ class ContainmentEngine:
         return self._integrations
 
     def hold_changed_at(self, agent_id: str) -> Any:
-        """When the agent's hold was last set or raised (None if no hold)."""
+        """When the agent's latest containment incident was recorded (None if no hold)."""
         with self._holds_lock:
             return self._hold_times.get(agent_id) if agent_id in self._holds else None
+
+    def hold_changed_seq(self, agent_id: str) -> int | None:
+        """The sequence number of the agent's latest containment incident (None if no hold)."""
+        with self._holds_lock:
+            return self._hold_seqs.get(agent_id) if agent_id in self._holds else None
 
     def hold(self, agent_id: str) -> ContainmentLevel | None:
         """The containment level this engine is enforcing for an agent, if any."""
@@ -214,11 +227,19 @@ class ContainmentEngine:
 
         # 1. Hold FIRST (before waiting for any other containment in progress),
         #    so every failure or delay below still leaves the agent denied.
+        #    Every request is a new containment INCIDENT (Phase 7): it takes a
+        #    new time and sequence number even when the level does not rise
+        #    (a repeat or lower-level request), so a recovery token issued, or
+        #    a recovery started, before it does not cover it. The level itself
+        #    never decreases.
         with self._holds_lock:
             current = self._holds.get(agent_id)
             if current is None or level.rank > current.rank:
                 self._holds[agent_id] = level
-                self._hold_times[agent_id] = utc_now()
+            incident_at = utc_now()
+            incident_seq = self._sup._next_containment_seq()
+            self._hold_times[agent_id] = incident_at
+            self._hold_seqs[agent_id] = incident_seq
         with self._lock:
             with self._holds_lock:
                 effective = self._holds.get(agent_id, level)
@@ -243,7 +264,8 @@ class ContainmentEngine:
 
             result = ContainmentResult(agent_id=agent_id, level=effective, reason=reason,
                                        trigger=trigger, actions=tuple(actions), audited=False)
-            audited = self._audit(result, requested=level, context=context)
+            audited = self._audit(result, requested=level, context=context,
+                                  incident_at=incident_at)
             return dataclasses.replace(result, audited=audited)
 
     # ------------------------------------------------------------------ #
@@ -318,9 +340,13 @@ class ContainmentEngine:
                 for r in results]
 
     def _audit(self, result: ContainmentResult, *, requested: ContainmentLevel,
-               context: Mapping[str, Any] | None) -> bool:
+               context: Mapping[str, Any] | None, incident_at: Any = None) -> bool:
         data = result.to_dict()
         data["requested_level"] = requested.value
+        if incident_at is not None:
+            # When the hold recorded this incident; replayed at restart so
+            # the restored state keeps the LATEST incident's time.
+            data["incident_at"] = incident_at.isoformat()
         if context:
             data["context"] = dict(context)
         severity = "critical" if result.level is ContainmentLevel.EMERGENCY else "high"
@@ -333,23 +359,26 @@ class ContainmentEngine:
 
     # ------------------------------------------------------------------ #
     def _release_hold(self, capability: object, agent_id: str, *,
-                      not_after: Any = None) -> bool:
+                      not_after: Any = None, seq_not_after: int | None = None) -> bool:
         """Lift an agent's hold. Only for the Recovery Manager (capability-checked).
 
         Completed actions are forgotten so a later incident runs them again.
-        If ``not_after`` is given and the hold was set or raised after it, the
-        hold is KEPT (a newer containment the authorization did not cover) and
-        False is returned. (Phase 7 fix.)
+        If the hold's latest incident was recorded after ``not_after`` (a
+        time) or after ``seq_not_after`` (a containment sequence number), or
+        its time or number is missing, the hold is KEPT (a newer containment
+        the authorization did not cover) and False is returned. (Phase 7 fix.)
         """
         if capability is None or capability is not self._sup._recovery_capability:
             raise UnauthorizedRecoveryError("releasing a hold requires the recovery capability")
         with self._lock:
             with self._holds_lock:
-                changed = self._hold_times.get(agent_id)
-                if (not_after is not None and agent_id in self._holds
-                        and changed is not None and changed > not_after):
+                # Missing time or number counts as newer (fail closed).
+                if agent_id in self._holds and newer_than_authorization(
+                        self._hold_times.get(agent_id), self._hold_seqs.get(agent_id),
+                        not_after=not_after, seq_not_after=seq_not_after):
                     return False
                 self._holds.pop(agent_id, None)
                 self._hold_times.pop(agent_id, None)
+                self._hold_seqs.pop(agent_id, None)
             self._done.pop(agent_id, None)
             return True

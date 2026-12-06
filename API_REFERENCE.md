@@ -92,7 +92,7 @@ Unregistered agents are always denied (`agent.unregistered`).
 | Method | Purpose |
 |---|---|
 | `register_agent(agent_id, *, name=None)` | Register an agent. An agent contained before a restart comes back contained. |
-| `agent_state(agent_id) -> AgentState` | The state being enforced (the stricter of the recorded state and any containment hold). |
+| `agent_state(agent_id) -> AgentState` | The state being enforced (the strictest of the recorded state, the containment engine's hold and any interceptor fallback hold). |
 | `quarantine(agent_id, reason) -> ContainmentResult` | Manual QUARANTINE (operator action). |
 | `emergency(agent_id, reason) -> ContainmentResult` | Manual EMERGENCY containment, i.e. the kill switch. |
 | `recover(agent_id, token) -> RecoveryResult` | Release with an operator-signed token. Raises `RecoveryDeniedError` (audited) if any check fails. |
@@ -207,8 +207,13 @@ supervised machine.
 
 A token records when it was signed (`issued_at_ms`, the operator's clock)
 and only covers containment recorded before that: sign it **after** reviewing
-the incident. If the agent is contained again later, the token is refused as
-`recovery.stale_authorization`. Tokens from versions before Phase 7 (no
+the incident. If the agent is contained again later - any new containment
+incident, including a repeat at the same or a lower level and an
+interceptor fallback hold, also one that happens while `recover()` runs - the
+token is refused as `recovery.stale_authorization` (or, if only a hold is
+newer, the older state is released and the newer hold is kept; the result's
+`notes` say so). This also holds after a restart: the restored state keeps
+the time of the latest incident in the audit log. Tokens from versions before Phase 7 (no
 `issued_at_ms`) are refused as `recovery.malformed_token`. Both machines'
 clocks must be accurate; see SECURITY.md, "Unverified assumptions".
 

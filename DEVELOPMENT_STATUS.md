@@ -20,7 +20,7 @@ security controls and the known limitations, and
 | 5 | CLI and high-level `Sentinel` library API | ✅ Complete (702 passed, 4 expected xfail, 0 skipped) |
 | 6 | Provider adapters (Anthropic, OpenAI, Gemini, Ollama, custom) | ✅ Complete (899 passed, 4 expected xfail, 0 skipped) |
 | 7 | Extended adversarial and kill-switch test suites | ✅ **APPROVED** 2026-12-06 (1007 passed, 13 expected xfail, 0 skipped) |
-| 8 | Documentation, GitHub preparation, CI | ⏳ **IN PROGRESS** (Stage 5 local final review done, no blockers found; repository identity decided, repository not yet created; CI never run on GitHub; local suite 1013 passed, 13 expected xfail, 0 skipped) |
+| 8 | Documentation, GitHub preparation, CI | ⏳ **IN PROGRESS** (repository on GitHub; first CI runs: Ubuntu 3.10-3.14 and Windows 3.13-3.14 passed, **Windows 3.10-3.12 failed** in recovery tests; recovery security hardening below fixes the cause, **not yet run on GitHub**; local suite 1083 passed, 13 expected xfail, 0 skipped) |
 
 ## Implemented and tested
 
@@ -294,6 +294,11 @@ start not refused, token accepted), none with an unrelated error.
 | 2026-12-06 | **1007 passed, 13 xfailed, 0 failed, 0 skipped** (2 runs) | Fixed in the self-test only: it waits until the clock has passed the containment's millisecond, checks the timestamp relationship, then signs with that time. New `tests/integration/test_selftest_recovery.py` (7 tests). Its deterministic same-millisecond test fails 5/5 against the old self-test with `recovery.stale_authorization`. CLI `python -m sentinel test`: 30/30 runs 8/8 |
 | 2026-12-06 | **1013 passed, 13 xfailed, 0 failed, 0 skipped** | Phase 8 Stage 3: new `tests/integration/test_examples.py` (6). Same result from the project, a fresh editable install and a pure-LF git checkout |
 | 2026-12-06 | **1013 passed, 13 xfailed, 0 failed, 0 skipped** | Phase 8 Stage 5 local final review (CPython 3.14.7, Windows 11): same result in the project and in a fresh editable install; CI report check passed (0 skipped, 13 xfailed as expected); self-test 8/8; shipped config valid; 4 examples exit 0. Local only - no GitHub Actions run |
+| 2026-12-06 | GitHub Actions run 47574360396 (`1f4f1ff`): 7/10 passed | Windows with Python 3.10, 3.11 and 3.12 failed (full test suite, report check); Ubuntu 3.10-3.14 and Windows 3.13-3.14 passed. Job logs not read (sign-in required) |
+| 2026-12-06 | **1024 passed, 13 xfailed, 0 failed, 0 skipped** | Recovery hardening Stage 0 (containment sequence number; simulated coarse clock tests) |
+| 2026-12-06 | new file: 10 failed, 48 passed | `test_phase7_incidents.py` first run: my test mistakes (an agent the shipped policy does not declare; a wrong expected sequence number; the registration time comes from the real clock) and one wrong expectation (a hold-only incident after the pre-release check releases the older state and KEEPS the hold - documented behaviour, not refused). Tests corrected; code unchanged |
+| 2026-12-06 | previous implementation: 49 failed, 10 passed | The 59 new tests run against an isolated copy of the Stage 0 code: 37 fail on behaviour (e.g. agent ends released; fallback hold cleared by recovery), 12 only on the missing internal API; the 10 that pass are over-correction guards |
+| 2026-12-06 | **1083 passed, 13 xfailed, 0 failed, 0 skipped** (2 runs) | Recovery hardening Stages 0-5 (CPython 3.14.7, Windows 11): CI report check passed; unit 462, integration 490 + 5 xfailed, adversarial 131 + 8 xfailed; self-test 8/8; shipped config valid; 4 examples exit 0; wheel builds, installs to a scratch target and passes its self-test. Not run on GitHub; Windows Python 3.10-3.12 only simulated |
 
 ## Phase 7 - APPROVED (2026-12-06)
 
@@ -352,6 +357,30 @@ tokens are `malformed_token`); audit logs without an anchor (written before
 Phase 7, or anchor deleted) are refused at start; tokens signed in the same
 millisecond as a containment are refused as stale (fail closed).
 
+## Recovery security hardening (Phase 8, 2026-12-06)
+
+Started from the Windows CI failures. Done locally as one change set
+(Stages 0-5); details in SECURITY.md, Recovery step 6, and ARCHITECTURE.md,
+Recovery.
+
+| Stage | Result |
+|---|---|
+| 0. Coarse-clock ordering | Containment sequence number (in memory, per `Supervisor`), read first by `recover()` and checked before the release, under the supervisor lock at the state release, and under each hold's lock at the hold release. Token `issued_at_ms` rule unchanged. Stale docstrings corrected |
+| 1. Same- and lower-level re-containment | Every `ContainmentEngine.apply()` and every `escalate_agent` to the same contained state is a new incident (new time and number). Missing time or number counts as newer (fail closed) |
+| 2. Restart and replay | A restored state keeps the latest incident time from the audit log (`incident_at`); unreadable -> registration time (fail closed). `stop()`/`start()` on one object keeps the counter; a new `Supervisor` restarts it and renumbers restored agents |
+| 3. Fallback holds | Kept by the supervisor (seen by every `Interceptor`), numbered and timed, checked and lifted by recovery like engine holds; no longer cleared by unrelated or older recoveries |
+| 4. Fallback persistence | Audited as `containment.fallback_hold` and restored as a contained state after a restart (smallest change: reuses the verified audit log). An in-memory hold whose audit write failed is enforced until the process ends but not restored (documented) |
+| 5. Documentation | SECURITY.md, ARCHITECTURE.md, API_REFERENCE.md, CHANGELOG.md, this file, docstrings |
+| 6. Token redesign | **Not done, not needed** for Stages 0-5: the token format (`srt1`) is unchanged. Recorded as a design option in SECURITY.md, "Planned" |
+
+Verification: `tests/integration/test_phase7_incidents.py` (59: 58
+deterministic, 1 stress) and the rewritten/added tests in
+`test_phase7_recovery.py` (30 + 1 xfail). Run against the previous
+implementation in an isolated copy, 37 of the 59 new tests fail on
+behaviour, 12 only on the missing internal API, 10 pass on both. Tested
+on CPython 3.14.7, Windows 11 only; the 15.6 ms Windows clock is
+simulated. GitHub Actions has not run this change.
+
 ## Phase 8 - IN PROGRESS (not complete)
 
 Scope: documentation, GitHub preparation, continuous integration.
@@ -361,7 +390,7 @@ Scope: documentation, GitHub preparation, continuous integration.
 | 1. Repository audit | Done 2026-12-06 (no changes) |
 | 2. Documentation | Done, accepted: README (status, what Sentinel is / is not, install, verified compatibility, tests, documentation index), CONTRIBUTING.md, CHANGELOG.md, cross-links |
 | 3. Repository hygiene | Done, awaiting review (details below) |
-| 4. CI (GitHub Actions) | Workflow written and validated locally, awaiting review. **Has never run on GitHub** (no repository yet), so no CI badge |
+| 4. CI (GitHub Actions) | Workflow written and validated locally. Ran on GitHub for commits `944e149` and `1f4f1ff`: 7 of 10 matrix entries passed; Windows with Python 3.10, 3.11 and 3.12 failed (full test suite and report check). See "Recovery security hardening" below. No CI badge yet |
 | 5. Final verification and release readiness | Local review done 2026-12-06: **no blockers identified**. Phase 8 is **not complete**: it needs a first GitHub Actions run and the owner decisions below |
 
 Stage 5 (2026-12-06), local final review. No files were changed by the
@@ -457,12 +486,14 @@ Stage 3 (2026-12-06):
 
 Still open (as of the Stage 5 review; severity from that review):
 
-- **HIGH - CI never executed remotely.** The workflow has only been
-  validated locally. Linux and Python 3.10-3.13 compatibility remain
-  **unverified**: verified only on CPython 3.14.7 / Windows 11 (full suite,
-  from the project, a fresh editable install, and a pure-LF checkout).
-  Python 3.10-3.13, Linux and macOS have never been run; the first GitHub
-  run may fail.
+- **HIGH - CI not green.** First GitHub runs (run 47574360396 on
+  `1f4f1ff`): Ubuntu with Python 3.10-3.14 and Windows with Python 3.13 and
+  3.14 passed; Windows with Python 3.10, 3.11 and 3.12 failed in the full
+  test suite (the job logs need a signed-in account and were not read
+  here). The recovery security hardening below addresses the identified
+  probable cause, a coarse host clock; it is **verified only with a
+  simulated clock** and has not run on those interpreters yet. macOS has
+  never been run.
 - **MEDIUM - private vulnerability reporting.** GitHub private
   vulnerability reporting (SECURITY.md) must be enabled in the repository
   settings once it exists; until then there is no private reporting
@@ -475,9 +506,9 @@ Still open (as of the Stage 5 review; severity from that review):
 - **INFORMATIONAL:** README's relative links would break if it were shown
   on PyPI; a stale, git-ignored `sentinel_ai.egg-info/` (2026-12-05) sits in
   the project root. (The project URLs are now in the package metadata.)
-- **Not yet a git repository**: nothing has been initialized, committed or
-  pushed, and the GitHub repository has not been created, so `git status` /
-  `git diff` cannot be run on it yet.
+- **Git repository**: created; `main` at `1f4f1ff` is on GitHub
+  (`origin/main`). The recovery hardening below is a local commit on top of
+  it, not pushed.
 - **INFORMATIONAL - no CI badge** until the workflow has run on GitHub.
 
 Decided 2026-12-06:

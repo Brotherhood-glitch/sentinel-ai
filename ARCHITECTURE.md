@@ -151,9 +151,65 @@ cancels it) or has already set a hold that the re-check sees.
 ```
 
 Step 6 is checked again under the supervisor lock at the moment of release,
-and the engine keeps any hold newer than the token. It compares the
+and each hold (the engine's and any fallback hold) is checked again under
+its own lock when it is lifted: a newer hold is kept. It compares the
 operator's clock (`issued_at_ms`) with this host's; see SECURITY.md,
 "Unverified assumptions".
+
+**Containment incidents.** Every containment request is one incident with
+a new time and a new value of a strictly increasing counter
+(`Supervisor._next_containment_seq`, own leaf lock), even when the level
+does not change: each `ContainmentEngine.apply()` (also a repeat at the
+same level or a lower-level request; the hold's level never decreases),
+`escalate_agent` to a contained state (also again to the same one, audited
+with `repeat_containment: true`), each interceptor fallback hold, and the
+registration of an agent whose contained state was restored from the
+audit log. `recover()` reads the counter before anything else
+(`_current_containment_seq`); an incident with a larger number is newer,
+even if its wall-clock time is equal (coarse clocks) or earlier. A missing
+time or number counts as newer (fail closed;
+`supervisor.newer_than_authorization`).
+
+**Counter lifecycle.** In memory, per `Supervisor` object, never written to
+the audit log or to tokens. `stop()` then `start()` on the same object
+keeps it, with agent records and holds. A new `Supervisor` (in practice, a
+process restart) starts from zero; restored agents take a fresh number at
+registration, and their state keeps the time of the latest incident in the
+log (`incident_at` in `containment.applied` / `containment.fallback_hold`,
+or the record's own time), so a token signed before any of them stays
+stale. If that time cannot be read, the registration time is used (fail
+closed).
+
+**Fallback holds.** When `ContainmentEngine.apply()` raises, the
+interceptor calls `Supervisor._set_fallback_hold`: the hold (state, time,
+number) is set in memory under its own lock first, then audited as
+`containment.fallback_hold`. It lives in the supervisor, so every
+`Interceptor` enforces it, and only `RecoveryManager` (with the capability)
+can lift it, through `_release_fallback_hold`, under the same staleness
+rules as the engine's hold.
+
+**Locks** (none is held while acquiring one listed before it):
+
+| Lock | Guards | Acquires inside it |
+|---|---|---|
+| `RecoveryManager._lock` | one `recover()` at a time | any lock below |
+| `ContainmentEngine._lock` | containment actions | `_holds_lock`, supervisor lock, counter lock |
+| `Supervisor._lock` | agent records, event bus | counter lock |
+| `ContainmentEngine._holds_lock` | engine holds | counter lock |
+| `Supervisor._fallback_lock` | fallback holds | counter lock |
+| `Supervisor._seq_lock` | the counter | nothing |
+
+The counter lock is a leaf, the holds and fallback locks only acquire the
+counter lock, and the supervisor lock never acquires an engine or recovery
+lock, so there is no cycle. Event handlers run while the supervisor lock is
+held; Sentinel's own handler takes no lock. A handler you subscribe must
+not call into the containment engine (it could deadlock with a thread
+inside `apply()`).
+
+The state release and the hold releases are separate steps. An incident
+that only renews a hold after the pre-release check releases the older
+state and keeps the newer hold; the agent stays denied and
+`recovery.completed` records the effective state.
 
 The Recovery Manager receives a one-time **recovery capability** from the
 supervisor; `Supervisor._release_agent` and `ContainmentEngine._release_hold`
@@ -165,9 +221,10 @@ LOCKED.
 | What | Where | Survives restart? |
 |---|---|---|
 | Configuration | YAML files → immutable objects | reloaded (fingerprints audited) |
-| Agent states | memory + `agent.state_changed` / `containment.applied` / `recovery.completed` audit records | **yes** (replayed from the verified audit log, keeping each containment's recorded time) |
+| Agent states | memory + `agent.state_changed` / `containment.applied` / `containment.fallback_hold` / `recovery.completed` audit records | **yes** (replayed from the verified audit log, keeping the time of the latest containment incident) |
 | Audit high-water mark | `<log>.anchor` file next to the log (HMAC-authenticated in HMAC mode) | **yes** (start refused if the log is missing, shorter, rewritten, or has no anchor) |
-| Containment holds | memory | via the audit replay above |
+| Containment holds (engine and fallback) | memory | as the agent's state, via the audit replay above (`containment.applied`, `containment.fallback_hold`) |
+| Containment sequence numbers | memory, per `Supervisor` object | no (restored agents are renumbered at registration; the latest incident **time** is restored) |
 | Behaviour history (5 min) | memory | no |
 | Rate-limit windows | memory | no |
 | Used recovery nonces | memory + audit log | **yes** |
@@ -176,7 +233,8 @@ LOCKED.
 
 `supervisor.started/stopped`, `config.loaded`, `agent.registered/deregistered/
 state_changed`, `agent.activity`, `security.decision`, `security.alert`,
-`containment.applied`, `operation.cancelled`, `process.started`,
+`containment.applied`, `containment.fallback_hold`, `operation.cancelled`,
+`process.started`,
 `recovery.denied`, `recovery.completed`, `supervisor.handler_error`.
 All except `agent.activity` are reserved: `Supervisor.emit()` refuses them,
 so application code (and anything it relays from an agent) cannot forge them.
