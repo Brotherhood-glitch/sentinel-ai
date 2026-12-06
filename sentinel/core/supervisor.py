@@ -20,11 +20,12 @@ example, calling a tool function directly). See SECURITY.md.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from datetime import datetime
 import threading
 from collections import defaultdict
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from sentinel.audit.logger import AuditLogger
 from sentinel.core.config import SentinelConfig, load_config
@@ -262,6 +263,47 @@ class Supervisor:
             del self._fallback_holds[agent_id]
             return True
 
+    def _effective_state(self, agent_id: str, recorded: AgentState | None = None) -> AgentState:
+        """The state ENFORCED for an agent (internal, Phase 7).
+
+        The strictest of its recorded state (``recorded`` if given, else read
+        now), the attached containment engine's hold and any fallback hold.
+        Every path that authorizes work for an agent, or removes it, must use
+        this and not ``AgentRecord.state`` alone: a hold can be in force while
+        the recorded state is not contained (the engine's state change failed,
+        the engine itself raised, or a recovery released the older state and
+        kept a newer hold).
+
+        Takes the engine's hold lock and then the fallback lock, one at a
+        time; neither acquires anything but the sequence lock, so this may be
+        called while holding the supervisor lock.
+
+        Raises:
+            UnknownAgentError: ``recorded`` not given and the agent is unknown.
+        """
+        state = self.get_agent(agent_id).state if recorded is None else recorded
+        engine = self._containment
+        if engine is not None:
+            state = engine.effective_state(agent_id, state)
+        fallback = self._fallback_hold(agent_id)
+        if fallback is not None and fallback[0].level > state.level:
+            state = fallback[0]
+        return state
+
+    @contextlib.contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Hold the supervisor lock (internal, Phase 7).
+
+        Every agent state change and every audit record is made under this
+        lock, so none can be recorded in between. The Recovery Manager uses it
+        to compute the state it reports and record ``recovery.completed`` as
+        one step. Containment HOLDS can still be set meanwhile (they do not
+        take this lock), but their audit records are then written AFTER, so
+        replaying the log never lets the older recovery record overwrite them.
+        """
+        with self._lock:
+            yield
+
     # ------------------------------------------------------------------ #
     # Lifecycle                                                          #
     # ------------------------------------------------------------------ #
@@ -378,13 +420,17 @@ class Supervisor:
 
         Blocking this stops a quarantined/locked agent from escaping
         containment by being removed and registered again with a clean state.
+        "Contained" is the ENFORCED state (Phase 7): also an agent whose
+        recorded state is not contained but which a containment engine hold or
+        a fallback hold still holds.
         """
         with self._lock:
             self._require_running()
             record = self._get(agent_id)
-            if record.state.is_contained:
+            enforced = self._effective_state(agent_id, record.state)
+            if enforced.is_contained:
                 raise InvalidStateTransitionError(
-                    f"agent {agent_id!r} is {record.state.value}; contained agents "
+                    f"agent {agent_id!r} is {enforced.value}; contained agents "
                     f"cannot be deregistered")
             del self._agents[agent_id]
             self._publish(Event(EventType.AGENT_DEREGISTERED, agent_id=agent_id))

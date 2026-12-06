@@ -416,11 +416,9 @@ class Interceptor:
         return max(levels, key=lambda lvl: lvl.rank) if levels else None
 
     def _effective_state(self, agent_id: str, recorded: AgentState) -> AgentState:
-        state = self._containment.effective_state(agent_id, recorded)
-        fallback = self._sup._fallback_hold(agent_id)
-        if fallback is not None and fallback[0].level > state.level:
-            state = fallback[0]
-        return state
+        # One shared rule for every enforcement path (the interceptor's engine
+        # is the supervisor's: checked in __init__).
+        return self._sup._effective_state(agent_id, recorded)
 
     def _contain(self, op: Operation, risk: Any) -> tuple[Any, tuple[Reason, ...]] | None:
         """Apply automatic containment if the configured policy authorizes it.

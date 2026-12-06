@@ -193,23 +193,42 @@ rules as the engine's hold.
 | Lock | Guards | Acquires inside it |
 |---|---|---|
 | `RecoveryManager._lock` | one `recover()` at a time | any lock below |
-| `ContainmentEngine._lock` | containment actions | `_holds_lock`, supervisor lock, counter lock |
-| `Supervisor._lock` | agent records, event bus | counter lock |
+| `ContainmentEngine._lock` | containment actions | process lock, supervisor lock, `_holds_lock`, counter lock |
+| `ProcessSupervisor._lock` | the agent's process list; check + start + register in `spawn()` | supervisor lock, `_holds_lock`, fallback lock |
+| `Supervisor._lock` | agent records, event bus, audit writes | `_holds_lock`, fallback lock (enforced-state check), counter lock, audit lock |
 | `ContainmentEngine._holds_lock` | engine holds | counter lock |
 | `Supervisor._fallback_lock` | fallback holds | counter lock |
 | `Supervisor._seq_lock` | the counter | nothing |
+| `AuditLogger._lock` | the log file | nothing |
 
-The counter lock is a leaf, the holds and fallback locks only acquire the
-counter lock, and the supervisor lock never acquires an engine or recovery
-lock, so there is no cycle. Event handlers run while the supervisor lock is
-held; Sentinel's own handler takes no lock. A handler you subscribe must
-not call into the containment engine (it could deadlock with a thread
-inside `apply()`).
+Locks are only ever acquired in the order of this table (none is held
+while acquiring one listed above it), so there is no cycle. In particular
+the holds and fallback locks acquire only the counter lock, so the
+enforced-state check (`Supervisor._effective_state`, which takes the holds
+lock and then the fallback lock, one at a time) may run under the
+supervisor lock, and the supervisor lock never acquires the engine,
+process or recovery lock. Event handlers run while the supervisor lock is
+held; Sentinel's own handler takes only the activity tracker's lock, a
+leaf. A handler you subscribe must not call into the containment engine or
+`spawn()` (it could deadlock with a thread inside `apply()` or `spawn()`).
+
+**One enforced-state rule.** `Supervisor._effective_state` - the strictest
+of the recorded state, the engine's hold and any fallback hold - is used by
+the interceptor (every tool and model call), `Sentinel.agent_state()`,
+`ProcessSupervisor.spawn()`, `Supervisor.deregister_agent()` and the state
+`recover()` reports. `spawn()` checks it, starts the process and registers
+it under the process lock, which EMERGENCY termination also takes to list
+the agent's processes; holds are set before termination starts, so a
+racing process is either refused or terminated.
 
 The state release and the hold releases are separate steps. An incident
 that only renews a hold after the pre-release check releases the older
-state and keeps the newer hold; the agent stays denied and
-`recovery.completed` records the effective state.
+state and keeps the newer hold; every enforcement path above still denies
+the agent (only `AgentRecord.state` shows the released state).
+`recover()` computes the enforced state and records it in
+`recovery.completed` as one step under the supervisor lock: every state
+change and audit record needs that lock, so an incident not reflected in
+the record is logged after it and a restart keeps it.
 
 The Recovery Manager receives a one-time **recovery capability** from the
 supervisor; `Supervisor._release_agent` and `ContainmentEngine._release_hold`
