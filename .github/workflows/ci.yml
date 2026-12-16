@@ -77,3 +77,51 @@ jobs:
         run: >-
           python -m sentinel --settings config/settings.yaml
           --policies config/policies.yaml config validate
+
+  coarse-clock:
+    # Windows with Python 3.10-3.12 has a 15.625 ms wall clock, and whether a
+    # timing-dependent test fails there depends on the runner's timer state.
+    # This job runs the full suite with that clock simulated (tests/coarse_clock.py),
+    # so such a test fails on every run instead of occasionally. It is in
+    # addition to the matrix above, not a replacement for it.
+    name: Coarse host clock simulation (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest and newest supported versions; the simulation itself does not
+        # depend on the interpreter.
+        python-version: ["3.10", "3.14"]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the repository
+        # actions/checkout v7.0.1, pinned to its commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        # actions/setup-python v7.1.0, pinned to its commit
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Sentinel and the development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run the full test suite on a simulated 15.625 ms clock
+        run: >-
+          python -m pytest -p tests.coarse_clock -p no:cacheprovider
+          --junitxml=coarse-clock-report.xml
+
+      - name: Check the test report (no skips, exactly the documented xfails)
+        if: ${{ !cancelled() }}
+        run: python .github/scripts/check_test_report.py coarse-clock-report.xml "$EXPECTED_XFAILS"

@@ -23,6 +23,7 @@ import pytest
 from sentinel.cli import selftest
 from sentinel.exceptions import RecoveryDeniedError
 from sentinel.recovery import create_recovery_token, generate_recovery_keypair
+from tests.conftest import wait_for_clock
 
 ITERATIONS = 150
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -135,6 +136,9 @@ def test_token_signed_before_a_newer_containment_is_still_refused():
         token = create_recovery_token(private, selftest.AGENT, operator="selftest",
                                       reason="reviewed first incident",
                                       now=selftest._issue_time_after_containment(s))
+        # The emergency must really be newer than the token; on a coarse clock
+        # it could otherwise land in the signing tick and be covered.
+        wait_for_clock(0.002)
         s.emergency(selftest.AGENT, "newer incident after signing")
         with pytest.raises(RecoveryDeniedError) as exc:
             s.recover(selftest.AGENT, token)
