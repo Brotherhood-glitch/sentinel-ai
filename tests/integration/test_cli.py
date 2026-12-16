@@ -20,7 +20,7 @@ from sentinel.audit.logger import AuditLogger
 from sentinel.cli import ExitCode, cli, main
 from sentinel.exceptions import RecoveryDeniedError
 from sentinel.recovery import generate_recovery_keypair
-from tests.conftest import CONFIG_DIR
+from tests.conftest import CONFIG_DIR, wait_for_clock
 
 AGENT = "example-assistant"
 SECRET = "AKIAIOSFODNN7EXAMPLE"
@@ -474,6 +474,11 @@ def test_operator_flow_keygen_sign_recover_verify(tmp_path):
     log = tmp_path / "audit.jsonl"
     build_log(log, public_key=public)
 
+    # The operator signs AFTER the containment, as in real use. "recovery sign"
+    # reads the clock itself; on a coarse clock (15.6 ms, Windows, Python
+    # 3.10-3.12) and a fast machine it could otherwise sign in the same tick as
+    # the containment, and the token would be (correctly) refused as stale.
+    wait_for_clock(0.002)
     token = run("recovery", "sign", "--agent", AGENT, "--operator", "oncall",
                 "--reason", "incident reviewed", "--private-key-file", str(key_file),
                 "--yes").stdout.strip()

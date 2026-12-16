@@ -151,6 +151,15 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
   `tests/integration/test_coarse_clock_timing.py` (13). New CI job
   `coarse-clock` runs the full suite with that clock simulated
   (`tests/coarse_clock.py`, `pytest -p tests.coarse_clock`).
+- **Tests (first `coarse-clock` CI run):** that job found one more case on
+  GitHub's faster Linux runners: `test_cli.py::
+  test_operator_flow_keygen_sign_recover_verify` signed with
+  `sentinel recovery sign` (which reads the clock itself) in the same tick as
+  the containment, and recovery was (correctly) refused as stale. It now
+  waits for the clock first. Whether a fast machine hits this depends on
+  machine speed, so the whole suite was also run with 250.25 ms and
+  1000.25 ms simulated ticks: this was the only test affected. Three more
+  deterministic tests cover the CLI signing path (16 in total).
 
 ### Phase 7 - extended adversarial and kill-switch tests (2026-12-06)
 

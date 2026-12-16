@@ -23,7 +23,9 @@ import time
 from datetime import datetime, timezone
 
 import pytest
+from click.testing import CliRunner
 
+from sentinel.cli import cli
 from sentinel.containment import ContainmentEngine
 from sentinel.core.models import AgentState
 from sentinel.exceptions import RecoveryDeniedError
@@ -214,4 +216,42 @@ def test_token_signed_in_the_containment_tick_is_still_refused(monkeypatch, supe
     token = create_recovery_token(keys[0], AGENT, operator="oncall-operator",
                                   reason="incident reviewed", now=signed_at)
     denied_as_stale(manager, token)
+    assert supervisor.get_agent(AGENT).state is AgentState.QUARANTINED
+
+
+# ============================================ the CLI signing path ===
+def cli_sign(tmp_path, private_key: str) -> str:
+    """Sign as the operator does, with ``sentinel recovery sign`` (reads the clock)."""
+    key_file = tmp_path / "operator.key"
+    key_file.write_text(private_key)
+    result = CliRunner().invoke(cli, ["recovery", "sign", "--agent", AGENT,
+                                      "--operator", "oncall", "--reason", "incident reviewed",
+                                      "--private-key-file", str(key_file), "--yes"],
+                                catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    return result.stdout.strip()
+
+
+def test_cli_token_signed_after_wait_for_clock_recovers_on_a_coarse_clock(env, keys,
+                                                                         tmp_path):
+    """CI failure in the coarse-clock job (test_cli.py::
+    test_operator_flow_keygen_sign_recover_verify): the CLI signed in the
+    containment's tick on a fast runner. Waiting for the clock first fixes it."""
+    sup, engine, manager = env
+    engine.quarantine(AGENT, "x")
+    wait_for_clock(0.002)
+    assert manager.recover(AGENT, cli_sign(tmp_path, keys[0])).to_state == "monitored"
+    assert sup.get_agent(AGENT).state is AgentState.MONITORED
+
+
+def test_cli_token_signed_in_the_containment_tick_is_still_refused(monkeypatch, supervisor,
+                                                                  keys, tmp_path):
+    """Unchanged security behaviour: without the wait, the CLI token carries the
+    containment's tick, truncated to an earlier millisecond, and is refused."""
+    clock = SteppingHostClock(monkeypatch, start_tick=1)     # tick not on a whole ms
+    supervisor.register_agent(AGENT)
+    engine = ContainmentEngine(supervisor)
+    manager = RecoveryManager(supervisor, public_key=keys[1], clock=clock.time)
+    engine.quarantine(AGENT, "x")
+    denied_as_stale(manager, cli_sign(tmp_path, keys[0]))
     assert supervisor.get_agent(AGENT).state is AgentState.QUARANTINED
