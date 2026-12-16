@@ -27,7 +27,7 @@ from sentinel.exceptions import RecoveryDeniedError
 from sentinel.interceptor import Interceptor
 from sentinel.recovery import RecoveryManager, create_recovery_token, generate_recovery_keypair
 from sentinel.recovery.tokens import CLOCK_SKEW_SECONDS
-from tests.conftest import operator_token
+from tests.conftest import operator_token, wait_for_clock
 
 AGENT = "a1"
 
@@ -76,7 +76,7 @@ def test_token_signed_before_newer_emergency_cannot_release(env, keys):
     sup, engine, manager = env
     engine.quarantine(AGENT, "suspicious output")
     old_token = operator_token(keys[0], AGENT)        # covers the quarantine only
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     engine.emergency(AGENT, "credential exfiltration attempt")
 
     denied(manager, old_token)
@@ -94,7 +94,7 @@ def test_stale_token_stays_refused_on_every_retry(env, keys):
     sup, engine, manager = env
     engine.quarantine(AGENT, "x")
     old_token = operator_token(keys[0], AGENT)
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     engine.emergency(AGENT, "y")
     for _ in range(3):
         denied(manager, old_token)
@@ -107,7 +107,7 @@ def test_newer_hold_only_containment_makes_token_stale(env, keys, monkeypatch):
     sup, engine, manager = env
     engine.quarantine(AGENT, "x")
     old_token = operator_token(keys[0], AGENT)
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     with monkeypatch.context() as mp:
         mp.setattr(sup, "escalate_agent",
                    lambda *a, **k: (_ for _ in ()).throw(RuntimeError("state store down")))
@@ -199,7 +199,7 @@ def test_concurrent_emergency_never_leaves_agent_released(shipped_config, keys):
 def test_token_signed_before_the_containment_is_stale(env, keys):
     sup, engine, manager = env
     before = time.time()
-    time.sleep(0.005)
+    wait_for_clock(0.005)
     engine.quarantine(AGENT, "x")
     assert contained_at(sup) > before
     denied(manager, sign(keys, before))
@@ -313,7 +313,7 @@ def test_restart_keeps_original_containment_time(shipped_config, tmp_path, keys)
     token = sign(keys, recorded.timestamp() + 0.005)
     sup.stop()
 
-    time.sleep(0.01)
+    wait_for_clock(0.01)
     sup2, _, manager2 = _file_env(shipped_config, path, keys)
     assert sup2.get_agent(AGENT).state is AgentState.QUARANTINED
     restored = sup2.get_agent(AGENT).state_changed_at
@@ -327,7 +327,7 @@ def test_restart_does_not_make_a_stale_token_valid(shipped_config, tmp_path, key
     sup, engine, _ = _file_env(shipped_config, path, keys)
     engine.quarantine(AGENT, "x")
     old_token = operator_token(keys[0], AGENT)
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     engine.emergency(AGENT, "y")
     sup.stop()
 
@@ -344,7 +344,7 @@ def test_operator_clock_behind_fails_closed(env, keys):
     (or wait) - documented assumption."""
     sup, engine, manager = env
     engine.quarantine(AGENT, "x")
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     denied(manager, sign(keys, time.time() - 10))
 
 
@@ -387,7 +387,7 @@ def test_KNOWN_LIMITATION_operator_clock_ahead_covers_containment_before_use(env
     sup, engine, manager = env
     engine.quarantine(AGENT, "x")
     token = sign(keys, time.time() + 20)            # really signed now, clock 20 s fast
-    time.sleep(0.002)
+    wait_for_clock(0.002)
     engine.emergency(AGENT, "new incident after signing")
     with pytest.raises(RecoveryDeniedError):
         manager.recover(AGENT, token)

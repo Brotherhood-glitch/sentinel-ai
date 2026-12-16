@@ -139,6 +139,18 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
   until the clock has passed the containment's millisecond.
 - `examples/detection_demo.py` printed an outdated "Phase 3 only recommends"
   note.
+- **Tests (intermittent CI failures on Windows, Python 3.10-3.12):** tests
+  waited a fixed 2-10 ms (`time.sleep`) to put a token after a containment,
+  or a containment after a token. The wall clock there advances in
+  15.625 ms ticks, so both often got the same time: recovery was (correctly)
+  refused as stale, or the newer containment was covered. The new
+  `tests.conftest.wait_for_clock()` waits until the clock is seen to advance
+  (2 s timeout, measured on `time.monotonic()`), and `operator_token()` signs
+  with that reading. Test changes only; recovery rules and assertions are
+  unchanged. New deterministic tests in
+  `tests/integration/test_coarse_clock_timing.py` (13). New CI job
+  `coarse-clock` runs the full suite with that clock simulated
+  (`tests/coarse_clock.py`, `pytest -p tests.coarse_clock`).
 
 ### Phase 7 - extended adversarial and kill-switch tests (2026-12-06)
 
