@@ -23,7 +23,7 @@ from typing import Callable, Sequence
 
 import yaml
 
-from sentinel.core.config import SentinelConfig, fingerprint
+from sentinel.core.config import SentinelConfig, fingerprint, load_yaml_text
 from sentinel.core.operations import Operation, OperationKind
 from sentinel.detection.base import (
     Detection,
@@ -160,7 +160,7 @@ class ConfigIntegrityMonitor:
             found: list[Detection] = []
             for label, path, expected in self._sources:
                 try:
-                    current = fingerprint(yaml.safe_load(path.read_text(encoding="utf-8")))
+                    current = fingerprint(load_yaml_text(path.read_text(encoding="utf-8")))
                 except (OSError, yaml.YAMLError) as exc:
                     found.append(self._detection(
                         "unreadable", label,

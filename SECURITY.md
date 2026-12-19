@@ -335,7 +335,7 @@ suite (current results are recorded in DEVELOPMENT_STATUS.md). It does
 | Control | Where |
 |---|---|
 | Strict config validation (unknown/missing keys, types, ranges, regexes, destinations, tool names, risk points) | `sentinel/core/config.py` |
-| Config immutable after loading, fingerprinted (SHA-256); `yaml.safe_load` only; secrets referenced by env-var *name* | `sentinel/core/config.py` |
+| Config immutable after loading, fingerprinted (SHA-256); safe YAML loader only (`yaml.SafeLoader` types), repeated keys refused; secrets referenced by env-var *name* | `sentinel/core/config.py` |
 | Recovery authorization cannot be disabled; restricted / `*sentinel*` tools cannot be granted | `sentinel/core/config.py` |
 | Hash-chained audit log (SHA-256 / HMAC-SHA256); damaged logs inspectable but never appended to; the running logger seals on a **size change** by another writer or on a write failure (a same-length edit is caught at the next verification, not at once - see "Damaged audit logs") | `sentinel/audit/logger.py` |
 | Secret redaction; raw content, argument values and evidence excerpts are never audited | `sentinel/audit/`, `sentinel/interceptor/` |

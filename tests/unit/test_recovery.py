@@ -295,6 +295,21 @@ def test_recovery_denied_if_config_invalid_on_disk(disk_setup, keys):
     assert sup.get_agent("a1").state is AgentState.LOCKED
 
 
+def test_recovery_denied_if_duplicate_key_added_on_disk(disk_setup, keys):
+    """Fail closed: the last value equals the running config, so the parsed data
+    and fingerprint are unchanged, but the file is ambiguous and is refused."""
+    sup, manager, cfg_dir = disk_setup
+    p = cfg_dir / "policies.yaml"
+    text = p.read_text(encoding="utf-8")
+    assert text.count("default_action: deny\n") == 1
+    p.write_text(text.replace("default_action: deny\n",
+                              "default_action: allow\ndefault_action: deny\n"),
+                 encoding="utf-8")
+    err = denied(manager, "a1", token(keys), "config_invalid")
+    assert "duplicate key 'default_action'" in str(err)
+    assert sup.get_agent("a1").state is AgentState.LOCKED
+
+
 def test_recovery_denied_if_audit_log_tampered(disk_setup, keys, tmp_path):
     sup, manager, _ = disk_setup
     log = tmp_path / "audit.jsonl"

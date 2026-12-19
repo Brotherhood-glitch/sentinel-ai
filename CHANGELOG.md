@@ -40,6 +40,16 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
 - Classifiers list the tested Python version and platform only (CPython
   3.14, Windows 11).
 - `.gitignore`: audit-log anchor files (`*.anchor`, `*.anchor.tmp`).
+- **Configuration files with a repeated key are refused** (`ConfigError`,
+  CLI exit code 3), naming the file, the key and both line numbers.
+  `yaml.safe_load` silently kept the last value, so a reviewer reading the
+  first one saw a different policy from the one enforced. Keys are compared
+  as YAML resolves them (`true`/`yes`, `1`/`1.0`, `~`/`null` are one key).
+  Overriding a value merged with `<<` stays legal; a second `<<` in one
+  mapping is refused. Still safe types only. The same loader is used when
+  recovery re-checks the files on disk (refused as `config_invalid`) and by
+  the configuration integrity monitor (`config_integrity.unreadable`). The
+  shipped files are unaffected (no repeated keys; same fingerprints).
 
 #### Removed
 - The empty `docs/` directory.

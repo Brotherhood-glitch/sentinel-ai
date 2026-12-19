@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sentinel.core.config import load_config
+from sentinel.core.config import fingerprint, load_config
 from sentinel.core.models import AgentState
 from sentinel.core.operations import Decision, Operation, OperationKind, Reason, Stage
 from sentinel.detection import (
@@ -332,6 +332,32 @@ def test_integrity_monitor(tmp_path: Path):
     assert [d.rule_id for d in mon.check(force=True)] == ["config_integrity.unreadable"]
     # The running config is unaffected.
     assert cfg.policies.default_action == "deny"
+
+
+def test_integrity_monitor_reports_a_duplicate_key_as_unreadable(tmp_path: Path):
+    """A repeated key whose LAST value equals the running config loads, with
+    yaml.safe_load, to the same data and fingerprint: it used to raise no
+    alert while the file showed a reviewer a different policy."""
+    s = tmp_path / "settings.yaml"
+    p = tmp_path / "policies.yaml"
+    s.write_text((CONFIG_DIR / "settings.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    text = (CONFIG_DIR / "policies.yaml").read_text(encoding="utf-8")
+    p.write_text(text, encoding="utf-8")
+    cfg = load_config(s, p)
+    mon = ConfigIntegrityMonitor(cfg, interval_seconds=5, clock=lambda: 0.0)
+    assert mon.check() == ()
+    assert text.count("    allowed_tools:\n") == 1
+    p.write_text(text.replace("    allowed_tools:\n",
+                              "    allowed_tools: [shell_exec]\n    allowed_tools:\n"),
+                 encoding="utf-8")
+    assert fingerprint(yaml.safe_load(p.read_text(encoding="utf-8"))) \
+        == cfg.policies_fingerprint                       # invisible to safe_load
+    found = mon.check(force=True)
+    assert [d.rule_id for d in found] == ["config_integrity.unreadable"]
+    assert found[0].severity == "high"
+    assert "DuplicateKeyError" in found[0].reason
+    assert cfg.policies.agents["example-assistant"].allowed_tools \
+        == ("search_knowledge_base", "create_support_ticket")   # running config unchanged
 
 
 def test_integrity_monitor_builtin_defaults_has_nothing_to_check():

@@ -692,19 +692,114 @@ def fingerprint(raw: Any) -> str:
 BUILTIN_SOURCE = "<built-in defaults>"
 
 
-def read_yaml(path: Path) -> Any:
-    """Read one YAML config file with ``yaml.safe_load``.
+class DuplicateKeyError(yaml.constructor.ConstructorError):
+    """A YAML mapping repeats a key.
+
+    ``yaml.safe_load`` silently keeps the LAST value of a repeated key, so a
+    reviewer reading the first one would see a different policy from the one
+    Sentinel enforces. Configuration files are therefore refused instead.
+    """
+
+
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+_VALUE_TAG = "tag:yaml.org,2002:value"
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that refuses repeated mapping keys.
+
+    It adds no constructors: only the safe YAML types are built, and Python
+    object tags (``!!python/...``) are still refused. Keys are compared after
+    YAML resolves them (``true``/``yes``/``1`` are one key), exactly as the
+    resulting ``dict`` would merge them. Only keys written in the mapping are
+    compared, before merge keys (``<<: *anchor``) are expanded, so overriding
+    a merged value stays legal; a second ``<<`` in one mapping is refused.
+
+    The check runs in ``flatten_mapping``, the first place SafeLoader sees a
+    mapping node and the only place it rewrites ``node.value`` (expanding
+    ``<<``). An anchored mapping can be flattened, through a ``<<`` that
+    refers to it, before it is constructed itself, so checking later would
+    see merged keys as written ones. Each node is checked once, unflattened.
+    """
+
+    def __init__(self, stream) -> None:
+        super().__init__(stream)
+        self._keys_checked: set[int] = set()
+        # (id(mapping node), entry index) -> where an alias key (``*k : v``) is
+        # written. The composer returns the anchored node itself for an alias,
+        # whose start_mark is the anchor's position, not the alias's.
+        self._alias_key_marks: dict[tuple[int, int], yaml.Mark] = {}
+
+    def compose_node(self, parent, index):
+        # The composer passes index=None only for a mapping key (and the root,
+        # which has no parent); the key's entry index is len(parent.value).
+        if parent is not None and index is None and self.check_event(yaml.AliasEvent):
+            self._alias_key_marks[(id(parent), len(parent.value))] = \
+                self.peek_event().start_mark
+        return super().compose_node(parent, index)
+
+    def flatten_mapping(self, node) -> None:
+        if id(node) not in self._keys_checked:
+            self._keys_checked.add(id(node))
+            self._refuse_repeated_keys(node)
+        super().flatten_mapping(node)
+
+    def _refuse_repeated_keys(self, node) -> None:
+        # Runs before node.value is first rewritten, so entry indexes still
+        # match the ones recorded in compose_node.
+        seen: dict[Any, yaml.Mark] = {}
+        merge_keys = 0
+        for index, (key_node, _) in enumerate(node.value):
+            mark = self._alias_key_marks.get((id(node), index), key_node.start_mark)
+            if key_node.tag == _MERGE_TAG:
+                merge_keys += 1
+                if merge_keys > 1:
+                    raise DuplicateKeyError(
+                        "while constructing a mapping", node.start_mark,
+                        "found more than one merge key '<<'", mark)
+                continue
+            if key_node.tag == _VALUE_TAG:
+                # A plain ``=`` key: SafeLoader's flatten_mapping retags it as
+                # a string before constructing it (no constructor exists for
+                # the value tag), so compare it as that string.
+                key: Any = self.construct_scalar(key_node)
+            else:
+                key = self.construct_object(key_node)
+            try:
+                first = seen.get(key)
+            except TypeError:
+                continue  # unhashable key: SafeLoader refuses it when constructing
+            if first is not None:
+                raise DuplicateKeyError(
+                    "while constructing a mapping", node.start_mark,
+                    f"found duplicate key {key!r} (first defined on line "
+                    f"{first.line + 1})", mark)
+            seen[key] = mark
+
+
+def load_yaml_text(text: str) -> Any:
+    """Parse configuration YAML: safe types only, and no repeated mapping keys.
 
     Raises:
-        ConfigError: unreadable file or invalid YAML.
+        yaml.YAMLError: invalid YAML, an unsafe tag, or a repeated key
+            (:class:`DuplicateKeyError`).
+    """
+    # A SafeLoader subclass: never constructs arbitrary Python objects.
+    return yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506
+
+
+def read_yaml(path: Path) -> Any:
+    """Read one YAML config file with :func:`load_yaml_text`.
+
+    Raises:
+        ConfigError: unreadable file, invalid YAML, or a repeated mapping key.
     """
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(f"cannot read config file {path}: {exc}") from exc
     try:
-        # safe_load never constructs arbitrary Python objects.
-        return yaml.safe_load(text)
+        return load_yaml_text(text)
     except yaml.YAMLError as exc:
         raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
 
