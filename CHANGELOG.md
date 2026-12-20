@@ -55,6 +55,16 @@ Security limitations are listed in [SECURITY.md](SECURITY.md).
 - The empty `docs/` directory.
 
 #### Fixed
+- **Config-integrity alerts were sent once per process.** The interceptor
+  sent each `config_integrity` alert (per rule and file) once and never
+  again, so a problem that cleared and later returned, or any later
+  problem of the same kind on that file, raised no alert. A problem is now
+  forgotten once a successful check no longer reports it, so it alerts
+  again if it returns; it still alerts only once while it lasts. A check
+  that fails clears nothing. Checking and updating the alert state is
+  atomic across threads, and alerts are recorded outside that lock, so an
+  alert handler that calls back into the interceptor neither deadlocks nor
+  repeats the alert.
 - **Security (recovery, fail-open on equal timestamps):** a containment
   applied while `recover()` was running, with the same recorded time as the
   start of `recover()`, was treated as covered by the token, so the newer

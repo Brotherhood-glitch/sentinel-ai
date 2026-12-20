@@ -60,6 +60,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -178,7 +179,10 @@ class Interceptor:
         self._detection = detection_engine or DetectionEngine(cfg)
         self._risk = risk_engine or RiskEngine(cfg.settings)
         self._integrity = integrity_monitor or ConfigIntegrityMonitor(cfg)
+        # Config-integrity problems currently alerted, so each alerts once while
+        # it lasts. Guarded by _alert_lock (see _check_config_integrity).
         self._alerted: set[tuple[str, str]] = set()
+        self._alert_lock = threading.Lock()
         if self._policy.config is not cfg or self._detection.config is not cfg:
             raise ConfigError("policy/detection engines and supervisor must share one "
                               "configuration")
@@ -469,34 +473,52 @@ class Interceptor:
             pass
 
     def _check_config_integrity(self) -> None:
-        """Raise a one-time system alert for each new config-file integrity problem.
+        """Raise one system alert for each config-file integrity problem while it lasts.
+
+        A problem that a successful check no longer reports has cleared, and is
+        forgotten: if it (or another problem with the same file) appears later,
+        it alerts again. A check that raises says nothing about the files, so
+        it clears nothing.
 
         Alerts are informational: the running configuration is immutable, so a
         changed file on disk cannot weaken enforcement.
         """
         if not self._sup.running:
             return
-        try:
-            problems = self._integrity.check()
-        except Exception as exc:  # noqa: BLE001
-            problems = ()
-            key = ("config_integrity.check_failed", type(exc).__name__)
-            if key not in self._alerted:
-                self._alerted.add(key)
-                try:
-                    self._sup._record_system_alert(
-                        {"rule_id": key[0], "error": f"{type(exc).__name__}: {exc}"}, "moderate")
-                except Exception:  # noqa: BLE001 - audit failures surface on decisions
-                    pass
-        for det in problems:
-            key = (det.rule_id, det.evidence[0].location if det.evidence else "")
-            if key in self._alerted:
-                continue
+        # (key, builds the alert data, severity, retry if recording fails)
+        new: list[tuple[tuple[str, str], Callable[[], dict[str, Any]], str, bool]] = []
+        # The check and the update of _alerted are one step: otherwise a thread
+        # holding an older result could re-mark a problem that has since cleared,
+        # and its recurrence would not alert. Alerts are recorded after the lock
+        # is released, because the supervisor runs event handlers while
+        # recording, and a handler may call back into this interceptor.
+        with self._alert_lock:
             try:
-                self._sup._record_system_alert(det.to_dict(), det.severity)
-                self._alerted.add(key)
-            except Exception:  # noqa: BLE001 - retried on the next operation
-                pass
+                problems = self._integrity.check()
+            except Exception as exc:  # noqa: BLE001
+                key = ("config_integrity.check_failed", type(exc).__name__)
+                if key not in self._alerted:
+                    self._alerted.add(key)
+                    data = {"rule_id": key[0], "error": f"{type(exc).__name__}: {exc}"}
+                    new.append((key, functools.partial(dict, data), "moderate", False))
+            else:
+                current = {(det.rule_id, det.evidence[0].location if det.evidence else ""): det
+                           for det in problems}
+                self._alerted.intersection_update(current)  # forget cleared problems
+                for key, det in current.items():
+                    if key not in self._alerted:
+                        self._alerted.add(key)
+                        # Serialized when recorded, outside the lock (detections
+                        # are frozen), so a failure there is retried like an
+                        # audit failure instead of escaping process().
+                        new.append((key, det.to_dict, det.severity, True))
+        for key, build_data, severity, retry in new:
+            try:
+                self._sup._record_system_alert(build_data(), severity)
+            except Exception:  # noqa: BLE001 - audit failures surface on decisions
+                if retry:  # a file problem is retried on the next operation
+                    with self._alert_lock:
+                        self._alerted.discard(key)
 
     def _audit(self, decision: Decision, op: Operation, fail_closed: bool) -> Decision:
         data = decision.to_dict()
